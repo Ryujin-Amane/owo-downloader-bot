@@ -53,6 +53,8 @@ class Settings:
         default_factory=lambda: ["https://api.cobalt.tools"]
     )
     extra_ping_urls: List[str] = field(default_factory=list)
+    proxy_urls: List[str] = field(default_factory=list)
+    use_free_proxies: bool = True
     cookies_file: Optional[str] = None
     cookies_text: Optional[str] = None
     cache_db_path: Path = field(default_factory=lambda: Path("/tmp/owo_cache.db"))
@@ -100,6 +102,8 @@ class Settings:
                 ["https://api.cobalt.tools"],
             ),
             extra_ping_urls=_parse_csv(os.getenv("EXTRA_PING_URLS"), []),
+            proxy_urls=_parse_csv(os.getenv("PROXY_URLS") or os.getenv("PROXY_URL"), []),
+            use_free_proxies=_parse_bool(os.getenv("USE_FREE_PROXIES"), True),
             cookies_file=os.getenv("COOKIES_FILE") or None,
             cookies_text=os.getenv("COOKIES_TEXT") or None,
             cache_db_path=Path(os.getenv("CACHE_DB_PATH", "/tmp/owo_cache.db")),

@@ -79,7 +79,15 @@ class OwoBot:
         if not self.settings.bot_token:
             raise ValueError("BOT_TOKEN is required to start OWO Downloader Bot.")
 
-        app = ApplicationBuilder().token(self.settings.bot_token).build()
+        app = (
+            ApplicationBuilder()
+            .token(self.settings.bot_token)
+            .read_timeout(60)
+            .write_timeout(120)
+            .connect_timeout(30)
+            .pool_timeout(30)
+            .build()
+        )
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_help))
         app.add_handler(CommandHandler("audio", self.cmd_audio))

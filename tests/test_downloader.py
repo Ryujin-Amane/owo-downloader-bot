@@ -267,3 +267,22 @@ async def test_pinterest_image_and_tiktok_photos(settings: Settings) -> None:
                 assert len(tik_res.extra_files) == 2
             finally:
                 tik_res.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_proxy_last_resort_fallback(settings: Settings) -> None:
+    settings.proxy_urls = ["http://127.0.0.1:8888"]
+    dl = UniversalDownloader(settings)
+
+    async def fake_ytdlp(url, quality, work_dir, proxy_url=None):
+        if proxy_url == "http://127.0.0.1:8888":
+            return DownloadResult(success=True, engine="yt-dlp", work_dir=work_dir)
+        return DownloadResult(success=False, error="IP blocked", work_dir=work_dir)
+
+    with (
+        patch.object(dl, "_try_ytdlp", side_effect=fake_ytdlp),
+        patch.object(dl, "_try_cobalt", return_value=DownloadResult(success=False, error="no")),
+    ):
+        res = await dl.download("https://www.youtube.com/watch?v=abc", quality="best")
+        assert res.success is True
+        assert res.engine == "yt-dlp-proxy"

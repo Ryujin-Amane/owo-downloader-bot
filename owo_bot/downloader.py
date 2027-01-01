@@ -130,6 +130,14 @@ class UniversalDownloader:
                 if result.error:
                     errors.append(f"OpenGraph: {result.error}")
 
+            # Tier 4: Last-resort proxy retry (for datacenter IP blocks on YouTube/Instagram)
+            if self.settings.proxy_urls or self.settings.use_free_proxies:
+                result = await self._try_ytdlp_with_proxy(url, quality, work_dir)
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"Proxy: {result.error}")
+
             shutil.rmtree(work_dir, ignore_errors=True)
             return DownloadResult(
                 success=False,
@@ -155,7 +163,13 @@ class UniversalDownloader:
             f"best[height<=720]/best"
         )
 
-    def _run_ytdlp_sync(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+    def _run_ytdlp_sync(
+        self,
+        url: str,
+        quality: str,
+        work_dir: Path,
+        proxy_url: Optional[str] = None,
+    ) -> DownloadResult:
         outtmpl = str(work_dir / "%(title).60s_%(id)s.%(ext)s")
         is_audio = quality == "audio"
 
@@ -167,10 +181,15 @@ class UniversalDownloader:
             "no_warnings": True,
             "retries": 2,
             "fragment_retries": 2,
-            "socket_timeout": 20,
+            "concurrent_fragment_downloads": 8,
+            "socket_timeout": 15,
             "http_headers": {"User-Agent": DEFAULT_USER_AGENT},
             "remote_components": ["ejs:github"],
         }
+
+        effective_proxy = proxy_url or (self.settings.proxy_urls[0] if self.settings.proxy_urls else None)
+        if effective_proxy:
+            ydl_opts["proxy"] = effective_proxy
 
         js_runtimes: Dict[str, Dict[str, str]] = {}
         deno_path = shutil.which("deno")
@@ -261,8 +280,46 @@ class UniversalDownloader:
             logger.debug("yt-dlp failed for %s: %s", url, exc)
             return DownloadResult(success=False, work_dir=work_dir, error=str(exc))
 
-    async def _try_ytdlp(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
-        return await asyncio.to_thread(self._run_ytdlp_sync, url, quality, work_dir)
+    async def _try_ytdlp(
+        self,
+        url: str,
+        quality: str,
+        work_dir: Path,
+        proxy_url: Optional[str] = None,
+    ) -> DownloadResult:
+        return await asyncio.to_thread(self._run_ytdlp_sync, url, quality, work_dir, proxy_url)
+
+    async def _try_ytdlp_with_proxy(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+        """Retry yt-dlp through configured or free public proxies as a last resort."""
+        proxies = list(self.settings.proxy_urls)
+        if not proxies and self.settings.use_free_proxies:
+            proxies = await self._fetch_free_proxies(limit=3)
+
+        for proxy_url in proxies[:3]:
+            res = await self._try_ytdlp(url, quality, work_dir, proxy_url=proxy_url)
+            if res.success:
+                res.engine = "yt-dlp-proxy"
+                return res
+        return DownloadResult(success=False, work_dir=work_dir, error="No working proxy succeeded")
+
+    async def _fetch_free_proxies(self, limit: int = 3) -> List[str]:
+        """Fetch a few low-latency public HTTP proxies for last-resort fallback."""
+        api_url = (
+            "https://api.proxyscrape.com/v2/"
+            "?request=displayproxies&protocol=http&timeout=2000&country=all&ssl=all&anonymity=all"
+        )
+        timeout = aiohttp.ClientTimeout(total=5)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(api_url) as resp:
+                    if resp.status != 200:
+                        return []
+                    text = await resp.text(errors="ignore")
+                    lines = [ln.strip() for ln in text.splitlines() if ":" in ln]
+                    return [f"http://{ln}" for ln in lines[:limit]]
+        except Exception as exc:
+            logger.debug("Failed to fetch free proxies: %s", exc)
+            return []
 
     @staticmethod
     def _find_downloaded_file(work_dir: Path, prepared: str, is_audio: bool) -> Optional[Path]:
@@ -768,7 +825,7 @@ class UniversalDownloader:
         total = 0
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with open(target_path, "wb") as f:
-            async for chunk in resp.content.iter_chunked(65536):
+            async for chunk in resp.content.iter_chunked(262144):
                 total += len(chunk)
                 if total > self.settings.max_file_size_bytes:
                     f.close()
