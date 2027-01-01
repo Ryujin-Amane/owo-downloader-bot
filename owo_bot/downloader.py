@@ -1,0 +1,500 @@
+"""Multi-tier universal media downloader engine for OWO Downloader Bot.
+
+Tier 1: yt-dlp (1000+ sites: YouTube, TikTok, Instagram, Facebook, X, Reddit, etc.)
+Tier 2: Cobalt API fallback (configurable instances)
+Tier 3: Platform-specific & OpenGraph fallbacks (TikWM for TikTok, og:video for generic web)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import os
+import re
+import shutil
+import subprocess
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
+
+import aiohttp
+import yt_dlp
+
+from .config import Settings
+from .utils import Platform, detect_platform, format_bytes, sanitize_filename
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+@dataclass
+class DownloadResult:
+    success: bool
+    file_path: Optional[Path] = None
+    work_dir: Optional[Path] = None
+    media_type: str = "video"  # "video" or "audio"
+    title: str = "Video"
+    engine: str = "yt-dlp"
+    file_size: int = 0
+    duration: Optional[int] = None
+    direct_url: Optional[str] = None
+    error: Optional[str] = None
+
+    def cleanup(self) -> None:
+        """Remove temporary download directory and all files inside it."""
+        if self.work_dir and self.work_dir.exists():
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+
+
+class UniversalDownloader:
+    """Universal downloader orchestrating yt-dlp, Cobalt, and lightweight fallbacks."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._semaphore = asyncio.Semaphore(settings.max_concurrent_downloads)
+        self._cookies_path = self._prepare_cookies_file()
+
+    def _prepare_cookies_file(self) -> Optional[str]:
+        if self.settings.cookies_file and Path(self.settings.cookies_file).is_file():
+            return self.settings.cookies_file
+        if self.settings.cookies_text:
+            target = self.settings.download_dir / "cookies.txt"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(self.settings.cookies_text, encoding="utf-8")
+            return str(target)
+        return None
+
+    async def download(self, url: str, quality: str = "best") -> DownloadResult:
+        """Download media from any supported URL using tiered fallback engines."""
+        async with self._semaphore:
+            work_dir = self.settings.download_dir / uuid.uuid4().hex[:12]
+            work_dir.mkdir(parents=True, exist_ok=True)
+
+            platform = detect_platform(url)
+            errors: List[str] = []
+
+            # Tier 1: yt-dlp
+            result = await self._try_ytdlp(url, quality, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"yt-dlp: {result.error}")
+
+            # Tier 2: Cobalt API
+            result = await self._try_cobalt(url, quality, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"Cobalt: {result.error}")
+
+            # Tier 3a: TikTok TikWM fallback
+            if platform == Platform.TIKTOK:
+                result = await self._try_tikwm(url, quality, work_dir)
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"TikWM: {result.error}")
+
+            # Tier 3b: Generic OpenGraph video fallback (for non-audio requests)
+            if quality != "audio":
+                result = await self._try_opengraph(url, work_dir)
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"OpenGraph: {result.error}")
+
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return DownloadResult(
+                success=False,
+                work_dir=None,
+                error=" | ".join(errors) if errors else "No downloadable media found.",
+            )
+
+    def _build_ytdlp_format(self, quality: str) -> str:
+        max_mb = max(5, self.settings.max_file_size_mb - 1)
+        if quality == "audio":
+            return f"bestaudio[filesize<{max_mb}M]/bestaudio/best"
+        if quality in {"720", "480", "360"}:
+            return (
+                f"bestvideo[height<={quality}][filesize<{max_mb}M]+bestaudio[filesize<12M]/"
+                f"best[height<={quality}][filesize<{max_mb}M]/"
+                f"best[height<={quality}][filesize_approx<{max_mb}M]/"
+                f"best[height<={quality}]/best"
+            )
+        return (
+            f"bestvideo[filesize<{max_mb}M]+bestaudio[filesize<12M]/"
+            f"best[filesize<{max_mb}M]/"
+            f"best[filesize_approx<{max_mb}M]/"
+            f"best[height<=720]/best"
+        )
+
+    def _run_ytdlp_sync(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+        outtmpl = str(work_dir / "%(title).60s_%(id)s.%(ext)s")
+        is_audio = quality == "audio"
+
+        ydl_opts: Dict[str, Any] = {
+            "format": self._build_ytdlp_format(quality),
+            "outtmpl": outtmpl,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "retries": 2,
+            "fragment_retries": 2,
+            "socket_timeout": 20,
+            "http_headers": {"User-Agent": DEFAULT_USER_AGENT},
+            "extractor_args": {
+                "youtube": {"player_client": ["android", "web"]},
+            },
+        }
+
+        if self._cookies_path:
+            ydl_opts["cookiefile"] = self._cookies_path
+
+        if is_audio:
+            ydl_opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ]
+        else:
+            ydl_opts["merge_output_format"] = "mp4"
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if not info:
+                    return DownloadResult(success=False, work_dir=work_dir, error="Empty metadata")
+
+                if "entries" in info and info["entries"]:
+                    info = info["entries"][0]
+
+                title = sanitize_filename(info.get("title") or "Media")
+                duration = info.get("duration")
+                file_path = self._find_downloaded_file(work_dir, ydl.prepare_filename(info), is_audio)
+
+                if not file_path or not file_path.exists():
+                    return DownloadResult(
+                        success=False,
+                        work_dir=work_dir,
+                        error="Downloaded file not found on disk",
+                    )
+
+                file_size = file_path.stat().st_size
+                if file_size > self.settings.max_file_size_bytes and not is_audio:
+                    compressed = self._compress_video_if_possible(file_path, work_dir)
+                    if compressed and compressed.stat().st_size <= self.settings.max_file_size_bytes:
+                        file_path = compressed
+                        file_size = file_path.stat().st_size
+                    else:
+                        return DownloadResult(
+                            success=False,
+                            work_dir=work_dir,
+                            error=(
+                                f"File size ({format_bytes(file_size)}) exceeds Telegram's "
+                                f"{self.settings.max_file_size_mb} MB limit. Try /quality 480 or 360."
+                            ),
+                        )
+
+                if file_size > self.settings.max_file_size_bytes:
+                    return DownloadResult(
+                        success=False,
+                        work_dir=work_dir,
+                        error=f"File exceeds {self.settings.max_file_size_mb} MB limit.",
+                    )
+
+                return DownloadResult(
+                    success=True,
+                    file_path=file_path,
+                    work_dir=work_dir,
+                    media_type="audio" if is_audio else "video",
+                    title=title,
+                    engine="yt-dlp",
+                    file_size=file_size,
+                    duration=int(duration) if duration else None,
+                )
+        except Exception as exc:
+            logger.debug("yt-dlp failed for %s: %s", url, exc)
+            return DownloadResult(success=False, work_dir=work_dir, error=str(exc))
+
+    async def _try_ytdlp(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+        return await asyncio.to_thread(self._run_ytdlp_sync, url, quality, work_dir)
+
+    @staticmethod
+    def _find_downloaded_file(work_dir: Path, prepared: str, is_audio: bool) -> Optional[Path]:
+        prepared_path = Path(prepared)
+        if is_audio:
+            mp3_candidate = prepared_path.with_suffix(".mp3")
+            if mp3_candidate.exists():
+                return mp3_candidate
+        if prepared_path.exists():
+            return prepared_path
+        mp4_candidate = prepared_path.with_suffix(".mp4")
+        if mp4_candidate.exists():
+            return mp4_candidate
+        files = [p for p in work_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
+        if files:
+            return max(files, key=lambda p: p.stat().st_size)
+        return None
+
+    def _compress_video_if_possible(self, input_path: Path, work_dir: Path) -> Optional[Path]:
+        """Compress video using ffmpeg to fit under Telegram's 50MB limit."""
+        if not shutil.which("ffmpeg"):
+            return None
+        output_path = work_dir / f"compressed_{input_path.stem}.mp4"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(input_path),
+            "-vf",
+            "scale='min(854,iw)':-2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "28",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=90,
+                check=False,
+            )
+            if proc.returncode == 0 and output_path.exists():
+                return output_path
+        except Exception as exc:
+            logger.debug("ffmpeg compression failed: %s", exc)
+        return None
+
+    async def _try_cobalt(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+        """Fallback to Cobalt API instances."""
+        if not self.settings.cobalt_api_urls:
+            return DownloadResult(success=False, work_dir=work_dir, error="No Cobalt instances configured")
+
+        is_audio = quality == "audio"
+        payload: Dict[str, Any] = {
+            "url": url,
+            "videoQuality": quality if quality in {"720", "480", "360"} else "720",
+            "downloadMode": "audio" if is_audio else "auto",
+            "filenameStyle": "basic",
+        }
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
+        }
+
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for base_url in self.settings.cobalt_api_urls:
+                try:
+                    async with session.post(f"{base_url}/", json=payload, headers=headers) as resp:
+                        if resp.status != 200:
+                            continue
+                        data = await resp.json(content_type=None)
+                        status = data.get("status")
+                        media_url: Optional[str] = None
+
+                        if status in {"stream", "redirect", "tunnel", "success"}:
+                            media_url = data.get("url")
+                        elif status == "picker" and data.get("picker"):
+                            first = data["picker"][0]
+                            media_url = first.get("url")
+
+                        if not media_url:
+                            continue
+
+                        ext = "mp3" if is_audio else "mp4"
+                        target_path = work_dir / f"cobalt_{uuid.uuid4().hex[:8]}.{ext}"
+                        size = await self._stream_to_file(session, media_url, target_path)
+                        if size is not None:
+                            return DownloadResult(
+                                success=True,
+                                file_path=target_path,
+                                work_dir=work_dir,
+                                media_type="audio" if is_audio else "video",
+                                title=sanitize_filename(data.get("filename") or "Media"),
+                                engine="cobalt",
+                                file_size=size,
+                                direct_url=media_url,
+                            )
+                except Exception as exc:
+                    logger.debug("Cobalt instance %s failed: %s", base_url, exc)
+
+        return DownloadResult(success=False, work_dir=work_dir, error="Cobalt instances unavailable")
+
+    async def _try_tikwm(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+        """Fallback for TikTok using TikWM API (no watermark)."""
+        is_audio = quality == "audio"
+        timeout = aiohttp.ClientTimeout(total=25)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(
+                    "https://www.tikwm.com/api/",
+                    params={"url": url, "hd": "1"},
+                    headers={"User-Agent": DEFAULT_USER_AGENT},
+                ) as resp:
+                    if resp.status != 200:
+                        return DownloadResult(success=False, work_dir=work_dir, error=f"HTTP {resp.status}")
+                    payload = await resp.json(content_type=None)
+                    if payload.get("code") != 0 or not payload.get("data"):
+                        return DownloadResult(
+                            success=False,
+                            work_dir=work_dir,
+                            error=payload.get("msg", "TikWM returned no data"),
+                        )
+
+                    data = payload["data"]
+                    media_url = (
+                        data.get("music")
+                        if is_audio
+                        else (data.get("hdplay") or data.get("play"))
+                    )
+                    if not media_url:
+                        return DownloadResult(success=False, work_dir=work_dir, error="No media URL in TikWM")
+
+                    ext = "mp3" if is_audio else "mp4"
+                    target_path = work_dir / f"tikwm_{uuid.uuid4().hex[:8]}.{ext}"
+                    size = await self._stream_to_file(session, media_url, target_path)
+                    if size is None:
+                        return DownloadResult(
+                            success=False,
+                            work_dir=work_dir,
+                            error="TikWM file exceeded size limit or failed to download",
+                        )
+
+                    return DownloadResult(
+                        success=True,
+                        file_path=target_path,
+                        work_dir=work_dir,
+                        media_type="audio" if is_audio else "video",
+                        title=sanitize_filename(data.get("title") or "TikTok Video"),
+                        engine="tikwm",
+                        file_size=size,
+                        duration=data.get("duration"),
+                        direct_url=media_url,
+                    )
+        except Exception as exc:
+            return DownloadResult(success=False, work_dir=work_dir, error=str(exc))
+
+    async def _try_opengraph(self, url: str, work_dir: Path) -> DownloadResult:
+        """Fallback for generic web pages exposing og:video or direct video tags."""
+        timeout = aiohttp.ClientTimeout(total=20)
+        headers = {"User-Agent": DEFAULT_USER_AGENT}
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers, allow_redirects=True) as resp:
+                    if resp.status != 200:
+                        return DownloadResult(success=False, work_dir=work_dir, error=f"HTTP {resp.status}")
+
+                    content_type = resp.headers.get("Content-Type", "").lower()
+                    if content_type.startswith("video/"):
+                        target_path = work_dir / f"direct_{uuid.uuid4().hex[:8]}.mp4"
+                        size = await self._stream_response_to_file(resp, target_path)
+                        if size is not None:
+                            return DownloadResult(
+                                success=True,
+                                file_path=target_path,
+                                work_dir=work_dir,
+                                media_type="video",
+                                title="Direct Video",
+                                engine="direct",
+                                file_size=size,
+                                direct_url=str(resp.url),
+                            )
+                        return DownloadResult(success=False, work_dir=work_dir, error="Direct video too large")
+
+                    if "html" not in content_type:
+                        return DownloadResult(success=False, work_dir=work_dir, error="Not an HTML or video response")
+
+                    page_text = await resp.text(errors="ignore")
+                    video_url = self._extract_og_video(page_text, str(resp.url))
+                    if not video_url:
+                        return DownloadResult(success=False, work_dir=work_dir, error="No og:video meta tag found")
+
+                    target_path = work_dir / f"og_{uuid.uuid4().hex[:8]}.mp4"
+                    size = await self._stream_to_file(session, video_url, target_path)
+                    if size is None:
+                        return DownloadResult(success=False, work_dir=work_dir, error="og:video download failed or too large")
+
+                    return DownloadResult(
+                        success=True,
+                        file_path=target_path,
+                        work_dir=work_dir,
+                        media_type="video",
+                        title="Web Video",
+                        engine="opengraph",
+                        file_size=size,
+                        direct_url=video_url,
+                    )
+        except Exception as exc:
+            return DownloadResult(success=False, work_dir=work_dir, error=str(exc))
+
+    @staticmethod
+    def _extract_og_video(page_html: str, base_url: str) -> Optional[str]:
+        patterns = [
+            r'<meta[^>]+(?:property|name)=["\']og:video:secure_url["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+(?:property|name)=["\']og:video["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+(?:property|name)=["\']twitter:player:stream["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<video[^>]+src=["\']([^"\']+)["\']',
+            r'<source[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, page_html, re.IGNORECASE)
+            if match:
+                raw_url = html.unescape(match.group(1).strip())
+                if raw_url:
+                    return urljoin(base_url, raw_url)
+        return None
+
+    async def _stream_to_file(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        target_path: Path,
+    ) -> Optional[int]:
+        async with session.get(url, headers={"User-Agent": DEFAULT_USER_AGENT}) as resp:
+            if resp.status != 200:
+                return None
+            return await self._stream_response_to_file(resp, target_path)
+
+    async def _stream_response_to_file(
+        self,
+        resp: aiohttp.ClientResponse,
+        target_path: Path,
+    ) -> Optional[int]:
+        content_length = resp.headers.get("Content-Length")
+        if content_length and content_length.isdigit():
+            if int(content_length) > self.settings.max_file_size_bytes:
+                return None
+
+        total = 0
+        with open(target_path, "wb") as f:
+            async for chunk in resp.content.iter_chunked(65536):
+                total += len(chunk)
+                if total > self.settings.max_file_size_bytes:
+                    f.close()
+                    target_path.unlink(missing_ok=True)
+                    return None
+                f.write(chunk)
+        return total if total > 0 else None

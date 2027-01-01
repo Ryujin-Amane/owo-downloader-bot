@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: owo-downloader-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: BOT_NAME
+        value: OWO Downloader Bot
+      - key: PORT
+        value: "10000"
+      - key: USE_WEBHOOK
+        value: "false"
+      - key: SELF_PING_INTERVAL
+        value: "480"
+      - key: MAX_FILE_SIZE_MB
+        value: "49"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "3"
+      - key: COBALT_API_URLS
+        value: https://api.cobalt.tools
