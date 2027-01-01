@@ -230,7 +230,7 @@ async def test_pinterest_image_and_tiktok_photos(settings: Settings) -> None:
             }
         )
 
-    app.router.add_get("/pin", handle_pin)
+    app.router.add_get("/pin/12345/", handle_pin)
     app.router.add_get("/pin.jpg", handle_img)
     app.router.add_get("/tikwm_photos", handle_tikwm_photos)
 
@@ -239,7 +239,7 @@ async def test_pinterest_image_and_tiktok_photos(settings: Settings) -> None:
         dl = UniversalDownloader(settings)
 
         # Pinterest image pin
-        pin_res = await dl._try_pinterest_fallback(f"{base_url}/pin", settings.download_dir / "p")
+        pin_res = await dl._try_pinterest_fallback(f"{base_url}/pin/12345/", settings.download_dir / "p")
         try:
             assert pin_res.success is True
             assert pin_res.media_type == "photo"

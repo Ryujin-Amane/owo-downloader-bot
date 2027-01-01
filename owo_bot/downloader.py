@@ -223,10 +223,11 @@ class UniversalDownloader:
             "retries": 1,
             "fragment_retries": 2,
             "concurrent_fragment_downloads": 8,
-            "socket_timeout": 12,
+            "socket_timeout": 10 if proxy_url else 12,
             "http_headers": {"User-Agent": DEFAULT_USER_AGENT},
-            "remote_components": ["ejs:github"],
         }
+        if not proxy_url:
+            ydl_opts["remote_components"] = ["ejs:github"]
 
         if player_clients:
             ydl_opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
@@ -484,7 +485,7 @@ class UniversalDownloader:
             return DownloadResult(success=False, work_dir=work_dir, error="Could not parse YouTube ID")
 
         instances = ["https://yt.chocolatemoo53.com"]
-        timeout = aiohttp.ClientTimeout(total=25)
+        timeout = aiohttp.ClientTimeout(total=120, sock_connect=10, sock_read=25)
         async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": DEFAULT_USER_AGENT}) as session:
             try:
                 async with session.get(
@@ -502,12 +503,21 @@ class UniversalDownloader:
                 pass
 
             is_audio = quality == "audio"
-            max_h = int(quality) if quality in {"720", "480", "360"} else 1080
+            max_h = int(quality) if quality in {"720", "480", "360"} else 720
             max_bytes = self.settings.max_file_size_bytes
 
-            for base in instances[:4]:
+            # Try direct Invidious instances first, then proxy-routed primary instance if blocked
+            attempts: List[tuple[str, Optional[str]]] = [(b, None) for b in instances[:4]]
+            for p_url in (await self.proxy_pool.get_proxies(limit=2)):
+                attempts.append((instances[0], p_url))
+
+            for base, proxy_url in attempts:
                 try:
-                    async with session.get(f"{base}/api/v1/videos/{video_id}?local=true") as resp:
+                    async with session.get(
+                        f"{base}/api/v1/videos/{video_id}?local=true",
+                        proxy=proxy_url,
+                        timeout=aiohttp.ClientTimeout(total=15),
+                    ) as resp:
                         if resp.status != 200:
                             continue
                         info = await resp.json(content_type=None)
@@ -527,7 +537,7 @@ class UniversalDownloader:
                             if not auds:
                                 continue
                             target = work_dir / f"inv_{video_id}.m4a"
-                            size = await self._stream_to_file(session, auds[0]["url"], target)
+                            size = await self._stream_to_file(session, auds[0]["url"], target, proxy_url=proxy_url)
                             if size is not None:
                                 mp3_path = work_dir / f"inv_{video_id}.mp3"
                                 if shutil.which("ffmpeg"):
@@ -581,8 +591,8 @@ class UniversalDownloader:
                             v_path = work_dir / "inv_v.mp4"
                             a_path = work_dir / "inv_a.m4a"
                             v_sz, a_sz = await asyncio.gather(
-                                self._stream_to_file(session, chosen_v["url"], v_path),
-                                self._stream_to_file(session, chosen_a["url"], a_path),
+                                self._stream_to_file(session, chosen_v["url"], v_path, proxy_url=proxy_url),
+                                self._stream_to_file(session, chosen_a["url"], a_path, proxy_url=proxy_url),
                             )
                             if v_sz and a_sz:
                                 merged = work_dir / f"inv_{video_id}.mp4"
@@ -614,7 +624,7 @@ class UniversalDownloader:
                         prog = [f for f in info.get("formatStreams", []) if f.get("url")]
                         if prog:
                             target = work_dir / f"inv_{video_id}.mp4"
-                            size = await self._stream_to_file(session, prog[0]["url"], target)
+                            size = await self._stream_to_file(session, prog[0]["url"], target, proxy_url=proxy_url)
                             if size is not None:
                                 w, h, d = self._probe_video_metadata(target, None, None, length_sec)
                                 return DownloadResult(
@@ -1086,11 +1096,24 @@ class UniversalDownloader:
         """Fallback for Pinterest pins (supports both video pins and image pins)."""
         timeout = aiohttp.ClientTimeout(total=20)
         headers = {"User-Agent": DEFAULT_USER_AGENT}
+        # Known Pinterest UI/CSS icon hashes that must never be treated as pin content
+        blocked_hashes = {
+            "d53b014d86a6b6761bf649a0ed813c2b",
+            "31e8455b6b965b1b93b35c0b4466f836",
+        }
         try:
             async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
                 async with session.get(url, allow_redirects=True) as resp:
                     if resp.status != 200:
                         return DownloadResult(success=False, work_dir=work_dir, error=f"HTTP {resp.status}")
+                    final_url = str(resp.url)
+                    if "show_error=true" in final_url or "/pin/" not in final_url:
+                        return DownloadResult(
+                            success=False,
+                            work_dir=work_dir,
+                            error="Pinterest pin not found or expired",
+                        )
+
                     page_html = await resp.text(errors="ignore")
                     title_match = re.search(
                         r'<meta[^>]+(?:property|name)=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
@@ -1125,15 +1148,18 @@ class UniversalDownloader:
                                 direct_url=video_url,
                             )
 
-                    # 2. Fall back to high-res image pin
+                    # 2. Fall back to high-res image pin from embedded JSON first, then og:image
                     img_patterns = [
-                        r'(https://i\.pinimg\.com/originals/[^"\'\s<>]+\.(?:jpg|jpeg|png|webp))',
+                        r'"orig"\s*:\s*\{[^}]*"url"\s*:\s*"(https://i\.pinimg\.com/[^"]+)"',
+                        r'"736x"\s*:\s*\{[^}]*"url"\s*:\s*"(https://i\.pinimg\.com/[^"]+)"',
+                        r'(https://i\.pinimg\.com/originals/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]+\.(?:jpg|jpeg|png|webp))',
                         r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
                     ]
                     for pattern in img_patterns:
-                        img_match = re.search(pattern, page_html, re.IGNORECASE)
-                        if img_match:
-                            img_url = html.unescape(img_match.group(1).strip())
+                        for match in re.finditer(pattern, page_html, re.IGNORECASE):
+                            img_url = html.unescape(match.group(1).strip())
+                            if any(bh in img_url for bh in blocked_hashes):
+                                continue
                             ext = "png" if ".png" in img_url.lower() else "jpg"
                             target_path = work_dir / f"pin_{uuid.uuid4().hex[:8]}.{ext}"
                             size = await self._stream_to_file(session, img_url, target_path, allow_images=True)
@@ -1230,8 +1256,11 @@ class UniversalDownloader:
         url: str,
         target_path: Path,
         allow_images: bool = False,
+        proxy_url: Optional[str] = None,
     ) -> Optional[int]:
-        async with session.get(url, headers={"User-Agent": DEFAULT_USER_AGENT}) as resp:
+        async with session.get(
+            url, headers={"User-Agent": DEFAULT_USER_AGENT}, proxy=proxy_url
+        ) as resp:
             if resp.status != 200:
                 return None
             return await self._stream_response_to_file(resp, target_path, allow_images=allow_images)

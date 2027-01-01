@@ -29,6 +29,7 @@ class KeepAliveStats:
     last_ping_status: Optional[str] = None
     downloads_completed: int = 0
     downloads_failed: int = 0
+    last_error: Optional[str] = None
 
     @property
     def uptime_seconds(self) -> int:
@@ -46,6 +47,7 @@ class KeepAliveStats:
             "last_ping_status": self.last_ping_status,
             "downloads_completed": self.downloads_completed,
             "downloads_failed": self.downloads_failed,
+            "last_error": self.last_error,
         }
 
 

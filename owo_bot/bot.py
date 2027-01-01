@@ -241,11 +241,16 @@ class OwoBot:
 
             if not result.success or not result.file_path:
                 self.stats.downloads_failed += 1
+                self.stats.last_error = f"[{platform}] {result.error or 'unknown'}"
                 logger.warning("Download failed for %s: %s", url, result.error)
-                await status_msg.edit_text(
-                    f"❌ Couldn't download this {platform} link.\n"
-                    "Please make sure it's public and try again, or use /quality <url> for a smaller resolution."
-                )
+                if result.error and "not found or expired" in result.error.lower():
+                    msg_text = f"❌ This {platform} link appears to be broken, deleted, or expired."
+                else:
+                    msg_text = (
+                        f"❌ Couldn't download this {platform} link.\n"
+                        "Please make sure it's public and try again, or use /quality <url> for a smaller resolution."
+                    )
+                await status_msg.edit_text(msg_text)
                 return
 
             size_label = format_bytes(result.file_size)
