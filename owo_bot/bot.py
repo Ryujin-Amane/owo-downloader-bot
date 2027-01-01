@@ -82,6 +82,7 @@ class OwoBot:
         app = (
             ApplicationBuilder()
             .token(self.settings.bot_token)
+            .concurrent_updates(True)
             .read_timeout(60)
             .write_timeout(120)
             .connect_timeout(30)

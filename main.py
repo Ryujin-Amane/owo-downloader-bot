@@ -58,6 +58,8 @@ async def run_bot() -> None:
 
     await app.initialize()
     await server.start(start_self_pinger=True)
+    if settings.use_free_proxies and not settings.proxy_urls:
+        asyncio.create_task(bot.downloader.proxy_pool.refresh())
     await app.start()
 
     if use_webhook:

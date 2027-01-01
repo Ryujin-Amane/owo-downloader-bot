@@ -24,6 +24,7 @@ import aiohttp
 import yt_dlp
 
 from .config import Settings
+from .proxies import ProxyPool
 from .utils import Platform, detect_platform, format_bytes, sanitize_filename
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ DEFAULT_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+BOT_CRAWLER_UA = "TelegramBot (like TwitterBot)"
 
 
 @dataclass
@@ -64,6 +66,10 @@ class UniversalDownloader:
         self.settings = settings
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_downloads)
         self._cookies_path = self._prepare_cookies_file()
+        self.proxy_pool = ProxyPool(
+            custom_proxies=settings.proxy_urls,
+            enable_free_proxies=settings.use_free_proxies,
+        )
 
     def _prepare_cookies_file(self) -> Optional[str]:
         if self.settings.cookies_file and Path(self.settings.cookies_file).is_file():
@@ -91,6 +97,28 @@ class UniversalDownloader:
             if result.error:
                 errors.append(f"yt-dlp: {result.error}")
 
+            # Tier 1b: YouTube alternate pipelines (Invidious proxy first for datacenter IPs, then android_vr & pytubefix)
+            if platform == Platform.YOUTUBE:
+                result = await self._try_invidious(url, quality, work_dir)
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"Invidious: {result.error}")
+
+                result = await self._try_ytdlp(
+                    url, quality, work_dir, player_clients=["android_vr"]
+                )
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"yt-dlp(android_vr): {result.error}")
+
+                result = await self._try_pytubefix(url, quality, work_dir)
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"pytubefix: {result.error}")
+
             # Tier 2: Cobalt API
             result = await self._try_cobalt(url, quality, work_dir)
             if result.success:
@@ -114,7 +142,15 @@ class UniversalDownloader:
                 if result.error:
                     errors.append(f"InstagramFallback: {result.error}")
 
-            # Tier 3c: Pinterest video or image fallback
+            # Tier 3c: X / Twitter fxtwitter & vxtwitter API fallback
+            if platform == Platform.TWITTER and quality != "audio":
+                result = await self._try_twitter_fallback(url, work_dir)
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"TwitterFallback: {result.error}")
+
+            # Tier 3d: Pinterest video or image fallback
             if platform == Platform.PINTEREST and quality != "audio":
                 result = await self._try_pinterest_fallback(url, work_dir)
                 if result.success:
@@ -151,13 +187,17 @@ class UniversalDownloader:
             return f"bestaudio[filesize<{max_mb}M]/bestaudio/best"
         if quality in {"720", "480", "360"}:
             return (
+                f"bestvideo[height<={quality}][vcodec^=avc1][filesize<{max_mb}M]+bestaudio[ext=m4a][filesize<12M]/"
                 f"bestvideo[height<={quality}][filesize<{max_mb}M]+bestaudio[filesize<12M]/"
+                f"best[height<={quality}][ext=mp4][filesize<{max_mb}M]/"
                 f"best[height<={quality}][filesize<{max_mb}M]/"
                 f"best[height<={quality}][filesize_approx<{max_mb}M]/"
                 f"best[height<={quality}]/best"
             )
         return (
+            f"bestvideo[height<=1080][vcodec^=avc1][filesize<{max_mb}M]+bestaudio[ext=m4a][filesize<12M]/"
             f"bestvideo[filesize<{max_mb}M]+bestaudio[filesize<12M]/"
+            f"best[ext=mp4][filesize<{max_mb}M]/"
             f"best[filesize<{max_mb}M]/"
             f"best[filesize_approx<{max_mb}M]/"
             f"best[height<=720]/best"
@@ -169,6 +209,7 @@ class UniversalDownloader:
         quality: str,
         work_dir: Path,
         proxy_url: Optional[str] = None,
+        player_clients: Optional[List[str]] = None,
     ) -> DownloadResult:
         outtmpl = str(work_dir / "%(title).60s_%(id)s.%(ext)s")
         is_audio = quality == "audio"
@@ -179,13 +220,16 @@ class UniversalDownloader:
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
-            "retries": 2,
+            "retries": 1,
             "fragment_retries": 2,
             "concurrent_fragment_downloads": 8,
-            "socket_timeout": 15,
+            "socket_timeout": 12,
             "http_headers": {"User-Agent": DEFAULT_USER_AGENT},
             "remote_components": ["ejs:github"],
         }
+
+        if player_clients:
+            ydl_opts["extractor_args"] = {"youtube": {"player_client": player_clients}}
 
         effective_proxy = proxy_url or (self.settings.proxy_urls[0] if self.settings.proxy_urls else None)
         if effective_proxy:
@@ -286,40 +330,320 @@ class UniversalDownloader:
         quality: str,
         work_dir: Path,
         proxy_url: Optional[str] = None,
+        player_clients: Optional[List[str]] = None,
     ) -> DownloadResult:
-        return await asyncio.to_thread(self._run_ytdlp_sync, url, quality, work_dir, proxy_url)
+        return await asyncio.to_thread(
+            self._run_ytdlp_sync, url, quality, work_dir, proxy_url, player_clients
+        )
+
+    def _run_pytubefix_sync(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+        try:
+            from pytubefix import YouTube
+        except ImportError:
+            return DownloadResult(success=False, work_dir=work_dir, error="pytubefix not installed")
+
+        is_audio = quality == "audio"
+        max_bytes = self.settings.max_file_size_bytes
+
+        for client in ("ANDROID_VR", "IOS"):
+            try:
+                yt = YouTube(url, client=client)
+                title = sanitize_filename(yt.title or "YouTube Video")
+
+                if is_audio:
+                    audio_stream = yt.streams.get_audio_only()
+                    if not audio_stream:
+                        continue
+                    out_file = Path(audio_stream.download(output_path=str(work_dir), filename="ptf_audio"))
+                    if out_file.stat().st_size > max_bytes:
+                        continue
+                    mp3_path = work_dir / f"ptf_{uuid.uuid4().hex[:8]}.mp3"
+                    if shutil.which("ffmpeg"):
+                        proc = subprocess.run(
+                            ["ffmpeg", "-y", "-i", str(out_file), "-vn", "-ab", "192k", str(mp3_path)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=45,
+                            check=False,
+                        )
+                        if proc.returncode == 0 and mp3_path.exists():
+                            out_file = mp3_path
+                    return DownloadResult(
+                        success=True,
+                        file_path=out_file,
+                        work_dir=work_dir,
+                        media_type="audio",
+                        title=title,
+                        engine="pytubefix",
+                        file_size=out_file.stat().st_size,
+                        duration=yt.length,
+                    )
+
+                # Try adaptive video + audio first for HD quality, then progressive
+                max_h = int(quality) if quality in {"720", "480", "360"} else 720
+                v_streams = (
+                    yt.streams.filter(adaptive=True, file_extension="mp4", only_video=True)
+                    .order_by("resolution")
+                    .desc()
+                )
+                selected_v = None
+                for vs in v_streams:
+                    res_num = int((vs.resolution or "0p").rstrip("p") or 0)
+                    if res_num <= max_h and (vs.filesize or 0) < max_bytes - 4 * 1024 * 1024:
+                        selected_v = vs
+                        break
+
+                a_stream = yt.streams.get_audio_only()
+                if selected_v and a_stream and shutil.which("ffmpeg"):
+                    v_path = Path(selected_v.download(output_path=str(work_dir), filename="ptf_v.mp4"))
+                    a_path = Path(a_stream.download(output_path=str(work_dir), filename="ptf_a.m4a"))
+                    merged = work_dir / f"ptf_{uuid.uuid4().hex[:8]}.mp4"
+                    proc = subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-i", str(v_path), "-i", str(a_path),
+                            "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", str(merged),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=60,
+                        check=False,
+                    )
+                    if proc.returncode == 0 and merged.exists() and merged.stat().st_size <= max_bytes:
+                        w, h, d = self._probe_video_metadata(merged, None, None, yt.length)
+                        return DownloadResult(
+                            success=True,
+                            file_path=merged,
+                            work_dir=work_dir,
+                            media_type="video",
+                            title=title,
+                            engine="pytubefix",
+                            file_size=merged.stat().st_size,
+                            duration=d,
+                            width=w,
+                            height=h,
+                        )
+
+                prog = (
+                    yt.streams.filter(progressive=True, file_extension="mp4")
+                    .order_by("resolution")
+                    .desc()
+                    .first()
+                )
+                if prog and (prog.filesize or 0) <= max_bytes:
+                    out_file = Path(prog.download(output_path=str(work_dir), filename=f"ptf_{uuid.uuid4().hex[:8]}.mp4"))
+                    if out_file.exists() and out_file.stat().st_size <= max_bytes:
+                        w, h, d = self._probe_video_metadata(out_file, None, None, yt.length)
+                        return DownloadResult(
+                            success=True,
+                            file_path=out_file,
+                            work_dir=work_dir,
+                            media_type="video",
+                            title=title,
+                            engine="pytubefix",
+                            file_size=out_file.stat().st_size,
+                            duration=d,
+                            width=w,
+                            height=h,
+                        )
+            except Exception as exc:
+                logger.debug("pytubefix client %s failed: %s", client, exc)
+
+        return DownloadResult(success=False, work_dir=work_dir, error="pytubefix failed")
+
+    async def _try_pytubefix(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._run_pytubefix_sync, url, quality, work_dir),
+                timeout=18,
+            )
+        except asyncio.TimeoutError:
+            return DownloadResult(success=False, work_dir=work_dir, error="pytubefix timed out")
+
+    @staticmethod
+    def _extract_youtube_id(url: str) -> Optional[str]:
+        patterns = [
+            r"(?:v=|/shorts/|/embed/|youtu\.be/)([A-Za-z0-9_-]{11})",
+        ]
+        for pattern in patterns:
+            m = re.search(pattern, url)
+            if m:
+                return m.group(1)
+        return None
+
+    @staticmethod
+    def _parse_height_from_label(label: Optional[str]) -> int:
+        if not label:
+            return 0
+        m = re.match(r"(\d+)", str(label))
+        return int(m.group(1)) if m else 0
+
+    async def _try_invidious(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
+        """Fetch YouTube streams via healthy public Invidious API instances with ?local=true proxy."""
+        video_id = self._extract_youtube_id(url)
+        if not video_id:
+            return DownloadResult(success=False, work_dir=work_dir, error="Could not parse YouTube ID")
+
+        instances = ["https://yt.chocolatemoo53.com"]
+        timeout = aiohttp.ClientTimeout(total=25)
+        async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": DEFAULT_USER_AGENT}) as session:
+            try:
+                async with session.get(
+                    "https://api.invidious.io/instances.json?sort_by=health",
+                    timeout=aiohttp.ClientTimeout(total=4),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        for item in data[:8]:
+                            if isinstance(item, list) and len(item) >= 2 and isinstance(item[1], dict):
+                                uri = (item[1].get("uri") or "").rstrip("/")
+                                if item[1].get("api") and uri.startswith("https://") and uri not in instances:
+                                    instances.append(uri)
+            except Exception:
+                pass
+
+            is_audio = quality == "audio"
+            max_h = int(quality) if quality in {"720", "480", "360"} else 1080
+            max_bytes = self.settings.max_file_size_bytes
+
+            for base in instances[:4]:
+                try:
+                    async with session.get(f"{base}/api/v1/videos/{video_id}?local=true") as resp:
+                        if resp.status != 200:
+                            continue
+                        info = await resp.json(content_type=None)
+                        title = sanitize_filename(info.get("title") or "YouTube Video")
+                        length_sec = info.get("lengthSeconds")
+
+                        auds = [
+                            f for f in info.get("adaptiveFormats", [])
+                            if str(f.get("type", "")).startswith("audio/mp4") and f.get("url")
+                        ] or [
+                            f for f in info.get("adaptiveFormats", [])
+                            if str(f.get("type", "")).startswith("audio/") and f.get("url")
+                        ]
+                        auds.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
+
+                        if is_audio:
+                            if not auds:
+                                continue
+                            target = work_dir / f"inv_{video_id}.m4a"
+                            size = await self._stream_to_file(session, auds[0]["url"], target)
+                            if size is not None:
+                                mp3_path = work_dir / f"inv_{video_id}.mp3"
+                                if shutil.which("ffmpeg"):
+                                    proc = subprocess.run(
+                                        ["ffmpeg", "-y", "-i", str(target), "-vn", "-ab", "192k", str(mp3_path)],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        timeout=45,
+                                        check=False,
+                                    )
+                                    if proc.returncode == 0 and mp3_path.exists():
+                                        target = mp3_path
+                                        size = target.stat().st_size
+                                return DownloadResult(
+                                    success=True,
+                                    file_path=target,
+                                    work_dir=work_dir,
+                                    media_type="audio",
+                                    title=title,
+                                    engine="invidious",
+                                    file_size=size,
+                                    duration=length_sec,
+                                )
+                            continue
+
+                        # Adaptive H.264 video + audio muxing (preferred: picks exact quality under 49MB)
+                        vids = [
+                            f for f in info.get("adaptiveFormats", [])
+                            if str(f.get("type", "")).startswith("video/mp4") and f.get("url")
+                        ]
+                        # Sort: H.264 (avc1) first, then highest resolution <= max_h
+                        vids.sort(
+                            key=lambda f: (
+                                1 if "avc1" in str(f.get("type", "")) else 0,
+                                self._parse_height_from_label(f.get("qualityLabel")),
+                            ),
+                            reverse=True,
+                        )
+
+                        chosen_v = None
+                        chosen_a = auds[0] if auds else None
+                        aud_size = int(chosen_a.get("clen") or 0) if chosen_a else 0
+                        for vf in vids:
+                            h_val = self._parse_height_from_label(vf.get("qualityLabel"))
+                            v_clen = int(vf.get("clen") or 0)
+                            if (h_val == 0 or h_val <= max_h) and (v_clen == 0 or v_clen + aud_size <= max_bytes):
+                                chosen_v = vf
+                                break
+
+                        if chosen_v and chosen_a and shutil.which("ffmpeg"):
+                            v_path = work_dir / "inv_v.mp4"
+                            a_path = work_dir / "inv_a.m4a"
+                            v_sz, a_sz = await asyncio.gather(
+                                self._stream_to_file(session, chosen_v["url"], v_path),
+                                self._stream_to_file(session, chosen_a["url"], a_path),
+                            )
+                            if v_sz and a_sz:
+                                merged = work_dir / f"inv_{video_id}.mp4"
+                                proc = subprocess.run(
+                                    [
+                                        "ffmpeg", "-y", "-i", str(v_path), "-i", str(a_path),
+                                        "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", str(merged),
+                                    ],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=60,
+                                    check=False,
+                                )
+                                if proc.returncode == 0 and merged.exists() and merged.stat().st_size <= max_bytes:
+                                    w, h, d = self._probe_video_metadata(merged, None, None, length_sec)
+                                    return DownloadResult(
+                                        success=True,
+                                        file_path=merged,
+                                        work_dir=work_dir,
+                                        media_type="video",
+                                        title=title,
+                                        engine="invidious",
+                                        file_size=merged.stat().st_size,
+                                        duration=d,
+                                        width=w,
+                                        height=h,
+                                    )
+
+                        prog = [f for f in info.get("formatStreams", []) if f.get("url")]
+                        if prog:
+                            target = work_dir / f"inv_{video_id}.mp4"
+                            size = await self._stream_to_file(session, prog[0]["url"], target)
+                            if size is not None:
+                                w, h, d = self._probe_video_metadata(target, None, None, length_sec)
+                                return DownloadResult(
+                                    success=True,
+                                    file_path=target,
+                                    work_dir=work_dir,
+                                    media_type="video",
+                                    title=title,
+                                    engine="invidious",
+                                    file_size=size,
+                                    duration=d,
+                                    width=w,
+                                    height=h,
+                                )
+                except Exception as exc:
+                    logger.debug("Invidious instance %s failed: %s", base, exc)
+
+        return DownloadResult(success=False, work_dir=work_dir, error="Invidious instances unavailable")
 
     async def _try_ytdlp_with_proxy(self, url: str, quality: str, work_dir: Path) -> DownloadResult:
-        """Retry yt-dlp through configured or free public proxies as a last resort."""
-        proxies = list(self.settings.proxy_urls)
-        if not proxies and self.settings.use_free_proxies:
-            proxies = await self._fetch_free_proxies(limit=3)
-
-        for proxy_url in proxies[:3]:
+        """Retry yt-dlp through pre-verified fast proxies as a last resort."""
+        proxies = await self.proxy_pool.get_proxies(limit=4)
+        for proxy_url in proxies:
             res = await self._try_ytdlp(url, quality, work_dir, proxy_url=proxy_url)
             if res.success:
                 res.engine = "yt-dlp-proxy"
                 return res
+            self.proxy_pool.invalidate(proxy_url)
         return DownloadResult(success=False, work_dir=work_dir, error="No working proxy succeeded")
-
-    async def _fetch_free_proxies(self, limit: int = 3) -> List[str]:
-        """Fetch a few low-latency public HTTP proxies for last-resort fallback."""
-        api_url = (
-            "https://api.proxyscrape.com/v2/"
-            "?request=displayproxies&protocol=http&timeout=2000&country=all&ssl=all&anonymity=all"
-        )
-        timeout = aiohttp.ClientTimeout(total=5)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(api_url) as resp:
-                    if resp.status != 200:
-                        return []
-                    text = await resp.text(errors="ignore")
-                    lines = [ln.strip() for ln in text.splitlines() if ":" in ln]
-                    return [f"http://{ln}" for ln in lines[:limit]]
-        except Exception as exc:
-            logger.debug("Failed to fetch free proxies: %s", exc)
-            return []
 
     @staticmethod
     def _find_downloaded_file(work_dir: Path, prepared: str, is_audio: bool) -> Optional[Path]:
@@ -400,7 +724,7 @@ class UniversalDownloader:
             "-i",
             str(input_path),
             "-vf",
-            "scale='min(854,iw)':-2",
+            "scale='min(854,iw)':-2,setsar=1",
             "-c:v",
             "libx264",
             "-preset",
@@ -548,6 +872,7 @@ class UniversalDownloader:
                             error="TikWM file exceeded size limit or failed to download",
                         )
 
+                    w, h, d = self._probe_video_metadata(target_path, None, None, data.get("duration"))
                     return DownloadResult(
                         success=True,
                         file_path=target_path,
@@ -556,27 +881,30 @@ class UniversalDownloader:
                         title=sanitize_filename(data.get("title") or "TikTok Video"),
                         engine="tikwm",
                         file_size=size,
-                        duration=data.get("duration"),
+                        duration=d,
+                        width=w,
+                        height=h,
                         direct_url=media_url,
                     )
         except Exception as exc:
             return DownloadResult(success=False, work_dir=work_dir, error=str(exc))
 
     async def _try_instagram_fallback(self, url: str, work_dir: Path) -> DownloadResult:
-        """Fallback for Instagram Reels/Posts on datacenter IPs via embed & mirror endpoints."""
+        """Fallback for Instagram Reels/Posts on datacenter IPs via InstaFix & embed endpoints."""
         match = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
         if not match:
             return DownloadResult(success=False, work_dir=work_dir, error="Unrecognized Instagram URL")
         shortcode = match.group(1)
 
         candidates = [
+            f"https://www.uuinstagram.com/reel/{shortcode}/",
+            f"https://www.uuinstagram.com/p/{shortcode}/",
+            f"https://www.kkinstagram.com/reel/{shortcode}/",
             f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
             f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
-            f"https://d.ddinstagram.com/reel/{shortcode}/",
-            f"https://d.kkinstagram.com/reel/{shortcode}/",
         ]
-        timeout = aiohttp.ClientTimeout(total=20)
-        headers = {"User-Agent": DEFAULT_USER_AGENT}
+        timeout = aiohttp.ClientTimeout(total=15)
+        headers = {"User-Agent": BOT_CRAWLER_UA}
 
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
             for candidate in candidates:
@@ -596,7 +924,7 @@ class UniversalDownloader:
                                     work_dir=work_dir,
                                     media_type="video",
                                     title="Instagram Video",
-                                    engine="instagram-embed",
+                                    engine="instagram-mirror",
                                     file_size=size,
                                     duration=d,
                                     width=w,
@@ -605,9 +933,10 @@ class UniversalDownloader:
                             continue
 
                         page_html = await resp.text(errors="ignore")
-                        video_url = self._extract_instagram_video_url(page_html)
-                        if not video_url:
+                        raw_video_url = self._extract_instagram_video_url(page_html)
+                        if not raw_video_url:
                             continue
+                        video_url = urljoin(str(resp.url), raw_video_url)
                         target_path = work_dir / f"ig_{shortcode}.mp4"
                         size = await self._stream_to_file(session, video_url, target_path)
                         if size is not None:
@@ -618,7 +947,7 @@ class UniversalDownloader:
                                 work_dir=work_dir,
                                 media_type="video",
                                 title="Instagram Video",
-                                engine="instagram-embed",
+                                engine="instagram-mirror",
                                 file_size=size,
                                 duration=d,
                                 width=w,
@@ -635,15 +964,123 @@ class UniversalDownloader:
             r'"video_url"\s*:\s*"([^"]+)"',
             r'<meta[^>]+(?:property|name)=["\']og:video:secure_url["\'][^>]+content=["\']([^"\']+)["\']',
             r'<meta[^>]+(?:property|name)=["\']og:video["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+(?:property|name)=["\']twitter:player:stream["\'][^>]+content=["\']([^"\']+)["\']',
         ]
         for pattern in patterns:
             match = re.search(pattern, page_html, re.IGNORECASE)
             if match:
                 raw = match.group(1).replace("\\u0026", "&").replace("\\/", "/")
                 raw = html.unescape(raw).strip()
-                if raw.startswith("http"):
+                if raw.startswith(("http", "/")):
                     return raw
         return None
+
+    async def _try_twitter_fallback(self, url: str, work_dir: Path) -> DownloadResult:
+        """Fallback for X / Twitter posts via d.fxtwitter, fxtwitter, & vxtwitter APIs."""
+        match = re.search(r"(?:twitter\.com|x\.com)/([^/]+/status/\d+)", url)
+        if not match:
+            return DownloadResult(success=False, work_dir=work_dir, error="Unrecognized X/Twitter URL")
+        status_path = match.group(1)
+
+        timeout = aiohttp.ClientTimeout(total=15)
+        headers = {"User-Agent": BOT_CRAWLER_UA}
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            # Fast path 1: direct MP4 redirect via d.fxtwitter.com
+            try:
+                async with session.get(f"https://d.fxtwitter.com/{status_path}", allow_redirects=True) as resp:
+                    ct = resp.headers.get("Content-Type", "").lower()
+                    if resp.status == 200 and ct.startswith("video/"):
+                        target = work_dir / f"x_{uuid.uuid4().hex[:8]}.mp4"
+                        size = await self._stream_response_to_file(resp, target)
+                        if size is not None:
+                            w, h, d = self._probe_video_metadata(target, None, None, None)
+                            return DownloadResult(
+                                success=True,
+                                file_path=target,
+                                work_dir=work_dir,
+                                media_type="video",
+                                title="X Video",
+                                engine="fxtwitter",
+                                file_size=size,
+                                duration=d,
+                                width=w,
+                                height=h,
+                            )
+            except Exception as exc:
+                logger.debug("d.fxtwitter failed: %s", exc)
+
+            # Fast path 2: JSON APIs (fxtwitter & vxtwitter)
+            for api_base in ("https://api.fxtwitter.com", "https://api.vxtwitter.com"):
+                try:
+                    async with session.get(f"{api_base}/{status_path}") as resp:
+                        if resp.status != 200:
+                            continue
+                        data = await resp.json(content_type=None)
+                        tweet = data.get("tweet") or data
+                        title = sanitize_filename(tweet.get("text") or "X Post")
+
+                        video_urls: List[str] = []
+                        media = tweet.get("media") or {}
+                        for v in media.get("videos") or []:
+                            if v.get("url"):
+                                video_urls.append(v["url"])
+                        for m_ext in tweet.get("media_extended") or []:
+                            if m_ext.get("type") in {"video", "gif"} and m_ext.get("url"):
+                                video_urls.append(m_ext["url"])
+                        for u in tweet.get("mediaURLs") or []:
+                            if ".mp4" in str(u):
+                                video_urls.append(u)
+
+                        for v_url in video_urls:
+                            target = work_dir / f"x_{uuid.uuid4().hex[:8]}.mp4"
+                            size = await self._stream_to_file(session, v_url, target)
+                            if size is not None:
+                                w, h, d = self._probe_video_metadata(target, None, None, None)
+                                return DownloadResult(
+                                    success=True,
+                                    file_path=target,
+                                    work_dir=work_dir,
+                                    media_type="video",
+                                    title=title,
+                                    engine="fxtwitter",
+                                    file_size=size,
+                                    duration=d,
+                                    width=w,
+                                    height=h,
+                                )
+
+                        photo_urls: List[str] = []
+                        for p in media.get("photos") or []:
+                            if p.get("url"):
+                                photo_urls.append(p["url"])
+                        for m_ext in tweet.get("media_extended") or []:
+                            if m_ext.get("type") == "image" and m_ext.get("url"):
+                                photo_urls.append(m_ext["url"])
+
+                        if photo_urls:
+                            paths: List[Path] = []
+                            total = 0
+                            for idx, p_url in enumerate(photo_urls[:10]):
+                                target = work_dir / f"x_img_{idx}.jpg"
+                                sz = await self._stream_to_file(session, p_url, target, allow_images=True)
+                                if sz:
+                                    paths.append(target)
+                                    total += sz
+                            if paths:
+                                return DownloadResult(
+                                    success=True,
+                                    file_path=paths[0],
+                                    extra_files=paths,
+                                    work_dir=work_dir,
+                                    media_type="photo" if len(paths) == 1 else "photos",
+                                    title=title,
+                                    engine="fxtwitter",
+                                    file_size=total,
+                                )
+                except Exception as exc:
+                    logger.debug("Twitter fallback %s failed: %s", api_base, exc)
+
+        return DownloadResult(success=False, work_dir=work_dir, error="No media found in X/Twitter post")
 
     async def _try_pinterest_fallback(self, url: str, work_dir: Path) -> DownloadResult:
         """Fallback for Pinterest pins (supports both video pins and image pins)."""

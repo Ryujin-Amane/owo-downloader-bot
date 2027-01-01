@@ -274,15 +274,93 @@ async def test_proxy_last_resort_fallback(settings: Settings) -> None:
     settings.proxy_urls = ["http://127.0.0.1:8888"]
     dl = UniversalDownloader(settings)
 
-    async def fake_ytdlp(url, quality, work_dir, proxy_url=None):
+    async def fake_ytdlp(url, quality, work_dir, proxy_url=None, player_clients=None):
         if proxy_url == "http://127.0.0.1:8888":
             return DownloadResult(success=True, engine="yt-dlp", work_dir=work_dir)
         return DownloadResult(success=False, error="IP blocked", work_dir=work_dir)
 
     with (
         patch.object(dl, "_try_ytdlp", side_effect=fake_ytdlp),
+        patch.object(dl, "_try_pytubefix", return_value=DownloadResult(success=False, error="no")),
+        patch.object(dl, "_try_invidious", return_value=DownloadResult(success=False, error="no")),
         patch.object(dl, "_try_cobalt", return_value=DownloadResult(success=False, error="no")),
     ):
         res = await dl.download("https://www.youtube.com/watch?v=abc", quality="best")
         assert res.success is True
         assert res.engine == "yt-dlp-proxy"
+
+
+@pytest.mark.asyncio
+async def test_youtube_pytubefix_and_invidious_fallbacks(settings: Settings) -> None:
+    dl = UniversalDownloader(settings)
+
+    with (
+        patch.object(dl, "_try_ytdlp", return_value=DownloadResult(success=False, error="blocked")),
+        patch.object(dl, "_try_pytubefix", return_value=DownloadResult(success=True, engine="pytubefix")),
+    ):
+        res = await dl.download("https://youtube.com/shorts/PDGw5ZdBDlk", quality="best")
+        assert res.success is True
+        assert res.engine == "pytubefix"
+
+    app = web.Application()
+
+    async def handle_inv_video(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "title": "Invidious Clip",
+                "lengthSeconds": 10,
+                "formatStreams": [{"url": f"{base_url}/stream.mp4"}],
+            }
+        )
+
+    async def handle_stream(_request: web.Request) -> web.Response:
+        return web.Response(body=b"INVIDIOUS_MP4", content_type="video/mp4")
+
+    async def handle_fxtwitter(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "tweet": {
+                    "text": "Cool X Video",
+                    "media": {"videos": [{"url": f"{base_url}/stream.mp4"}]},
+                }
+            }
+        )
+
+    app.router.add_get("/api/v1/videos/PDGw5ZdBDlk", handle_inv_video)
+    app.router.add_get("/stream.mp4", handle_stream)
+    app.router.add_get("/user/status/12345", handle_fxtwitter)
+
+    async with TestServer(app) as server:
+        base_url = str(server.make_url("")).rstrip("/")
+        import aiohttp
+
+        orig_get = aiohttp.ClientSession.get
+
+        def patched_get(self, url, *args, **kwargs):
+            s_url = str(url)
+            if "yt.chocolatemoo53.com" in s_url:
+                url = f"{base_url}/api/v1/videos/PDGw5ZdBDlk"
+            elif "api.invidious.io" in s_url:
+                url = f"{base_url}/nonexistent"
+            elif "api.fxtwitter.com" in s_url:
+                url = f"{base_url}/user/status/12345"
+            return orig_get(self, url, *args, **kwargs)
+
+        (settings.download_dir / "inv").mkdir(parents=True, exist_ok=True)
+        (settings.download_dir / "tw").mkdir(parents=True, exist_ok=True)
+        with patch.object(aiohttp.ClientSession, "get", patched_get):
+            inv_res = await dl._try_invidious("https://youtube.com/shorts/PDGw5ZdBDlk", "best", settings.download_dir / "inv")
+            try:
+                assert inv_res.success is True
+                assert inv_res.engine == "invidious"
+                assert inv_res.file_size == len(b"INVIDIOUS_MP4")
+            finally:
+                inv_res.cleanup()
+
+            tw_res = await dl._try_twitter_fallback("https://x.com/user/status/12345", settings.download_dir / "tw")
+            try:
+                assert tw_res.success is True
+                assert tw_res.engine == "fxtwitter"
+                assert tw_res.file_size == len(b"INVIDIOUS_MP4")
+            finally:
+                tw_res.cleanup()
