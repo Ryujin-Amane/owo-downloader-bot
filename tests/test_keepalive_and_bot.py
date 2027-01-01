@@ -237,12 +237,47 @@ async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
     fake_tg_bot.username = "OwODownloaderBot"
     fake_tg_bot.send_video = AsyncMock()
 
+    # 1. Brand new group user hasn't started the bot in DM -> prompted with Start button
+    new_user_msg = MagicMock()
+    new_user_msg.text = "/dl"
+    new_user_msg.reply_to_message = replied_msg
+    new_user_msg.chat = MagicMock(type="supergroup")
+    new_user_msg.reply_text = AsyncMock()
+    await bot.cmd_download(
+        SimpleNamespace(message=new_user_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
+        SimpleNamespace(args=[], bot=fake_tg_bot),
+    )
+    assert mock_downloader.download.await_count == 0
+    prompt_kb = new_user_msg.reply_text.call_args.kwargs["reply_markup"]
+    start_url = prompt_kb.inline_keyboard[0][0].url
+    assert "https://t.me/OwODownloaderBot?start=dl_" in start_url
+    start_token = start_url.split("?start=")[1]
+
+    # 2. User taps the Start button in DM -> marks user started and downloads immediately
+    dm_start_msg = MagicMock()
+    dm_start_msg.chat = MagicMock(type="private")
+    dm_start_msg.chat.send_action = AsyncMock()
+    dm_start_msg.reply_text = AsyncMock(return_value=status_msg)
+    dm_start_msg.reply_video = AsyncMock(return_value=SimpleNamespace(video=SimpleNamespace(file_id="DM_VID_1")))
+    await bot.cmd_start(
+        SimpleNamespace(message=dm_start_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
+        SimpleNamespace(args=[start_token], bot=fake_tg_bot),
+    )
+    assert bot.cache.has_user_started(12345) is True
+    assert mock_downloader.download.await_count == 1
+
+    # 3. Now registered user runs /dl in a media-restricted group -> falls back to DM upload
+    work_dir.mkdir(parents=True, exist_ok=True)
+    video_file.write_bytes(b"SAMPLE_VIDEO_DATA_2")
+    replied_msg2 = SimpleNamespace(text="https://youtube.com/shorts/OTHER_ID", entities=[], caption=None, caption_entities=[])
+    grp_cmd_msg.reply_to_message = replied_msg2
+
     await bot.cmd_download(
         SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
         SimpleNamespace(args=[], bot=fake_tg_bot),
     )
 
-    assert mock_downloader.download.await_count == 1
+    assert mock_downloader.download.await_count == 2
     assert fake_tg_bot.send_video.await_count == 1
     assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == 12345
     assert "sent the video to your DM" in status_msg.edit_text.call_args.args[0]

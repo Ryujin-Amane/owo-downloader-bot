@@ -124,15 +124,33 @@ class OwoBot:
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
+        user = getattr(update, "effective_user", None) or getattr(update.message, "from_user", None)
+        if user is not None and not getattr(user, "is_bot", False) and isinstance(getattr(user, "id", None), int):
+            self.cache.mark_user_started(user.id)
+
         args = getattr(context, "args", None) or []
-        if args and str(args[0]).startswith("dl_"):
-            token = str(args[0])[3:]
-            url = self._pending_urls.pop(token, None)
-            if url:
-                await self._process_download(
-                    update, url, quality="best", explicit_command=True, context=context
-                )
-                return
+        if args:
+            arg = str(args[0])
+            if arg.startswith("dl_a_"):
+                url = self._pending_urls.pop(arg[5:], None)
+                if url:
+                    await self._process_download(
+                        update, url, quality="audio", explicit_command=True, context=context
+                    )
+                    return
+            elif arg.startswith("dl_q_"):
+                url = self._pending_urls.pop(arg[5:], None)
+                if url:
+                    await self._send_quality_picker(update.message, url)
+                    return
+            elif arg.startswith("dl_"):
+                url = self._pending_urls.pop(arg[3:], None)
+                if url:
+                    await self._process_download(
+                        update, url, quality="best", explicit_command=True, context=context
+                    )
+                    return
+
         await update.message.reply_text(
             WELCOME_TEXT.format(bot_name=html.escape(self.settings.bot_name)),
             reply_markup=DEVELOPER_KEYBOARD,
@@ -148,6 +166,54 @@ class OwoBot:
             parse_mode="HTML",
         )
 
+    async def _ensure_group_user_started(
+        self,
+        update: Update,
+        context: Optional[ContextTypes.DEFAULT_TYPE],
+        message,
+        url: str,
+        mode: str = "best",
+    ) -> bool:
+        """Require group users to have started the bot in DM first; prompt them if not."""
+        chat_type = getattr(getattr(message, "chat", None), "type", "private")
+        user = getattr(update, "effective_user", None) or getattr(message, "from_user", None)
+        user_id = getattr(user, "id", None) if user is not None else None
+
+        if chat_type == "private":
+            if isinstance(user_id, int):
+                self.cache.mark_user_started(user_id)
+            return True
+
+        if chat_type not in {"group", "supergroup"} or not isinstance(user_id, int):
+            return True
+
+        if self.cache.has_user_started(user_id):
+            return True
+
+        token = self._store_pending_url(url)
+        prefix = "dl_a_" if mode == "audio" else ("dl_q_" if mode == "quality" else "dl_")
+        bot_username = getattr(getattr(context, "bot", None), "username", None) if context else None
+        if bot_username:
+            kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🚀 Start Bot & Download",
+                            url=f"https://t.me/{bot_username}?start={prefix}{token}",
+                        )
+                    ]
+                ]
+            )
+            await message.reply_text(
+                "👋 Please start me in DM first so I can download videos for you!",
+                reply_markup=kb,
+            )
+        else:
+            await message.reply_text(
+                "👋 Please open my DM and tap /start first, then send your link again!"
+            )
+        return False
+
     async def cmd_download(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
@@ -157,6 +223,8 @@ class OwoBot:
                 "Usage: `/dl <url>` (or reply to a link with `/dl`)",
                 parse_mode="Markdown",
             )
+            return
+        if not await self._ensure_group_user_started(update, context, update.message, url, mode="best"):
             return
         await self._process_download(
             update, url, quality="best", explicit_command=True, context=context
@@ -169,20 +237,14 @@ class OwoBot:
         if not url:
             await update.message.reply_text("Usage: `/audio <url>`", parse_mode="Markdown")
             return
+        if not await self._ensure_group_user_started(update, context, update.message, url, mode="audio"):
+            return
         await self._process_download(
             update, url, quality="audio", explicit_command=True, context=context
         )
 
-    async def cmd_quality(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message:
-            return
-        url = self._extract_command_or_reply_url(update, context)
-        if not url:
-            await update.message.reply_text("Usage: `/quality <url>`", parse_mode="Markdown")
-            return
-
+    async def _send_quality_picker(self, message, url: str) -> None:
         token = self._store_pending_url(url)
-
         keyboard = InlineKeyboardMarkup(
             [
                 [
@@ -199,11 +261,22 @@ class OwoBot:
             ]
         )
         platform = detect_platform(url).value
-        await update.message.reply_text(
+        await message.reply_text(
             f"Select download quality for *{platform}* link:",
             reply_markup=keyboard,
             parse_mode="Markdown",
         )
+
+    async def cmd_quality(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        url = self._extract_command_or_reply_url(update, context)
+        if not url:
+            await update.message.reply_text("Usage: `/quality <url>`", parse_mode="Markdown")
+            return
+        if not await self._ensure_group_user_started(update, context, update.message, url, mode="quality"):
+            return
+        await self._send_quality_picker(update.message, url)
 
     async def handle_quality_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -275,6 +348,10 @@ class OwoBot:
         chat_type = getattr(getattr(message, "chat", None), "type", "private")
         is_group = chat_type in {"group", "supergroup"}
         silent_group_generic = is_group and not explicit_command and detected == Platform.GENERIC
+
+        if not silent_group_generic:
+            if not await self._ensure_group_user_started(update, context, message, url, mode=quality):
+                return
 
         cached = self.cache.get(url, quality)
         if cached:
