@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import uuid
@@ -9,7 +10,7 @@ from typing import Dict, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ChatAction
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -327,11 +328,13 @@ class OwoBot:
         status_msg = None
         if not silent_group_generic:
             status_msg = await message.reply_text(
-                f"⏳ Downloading from <b>{html.escape(platform)}</b>...",
+                f"⠋ <code>[▰▰▱▱▱▱▱▱▱▱]</code> <b>Connecting to {html.escape(platform)}...</b>",
                 parse_mode="HTML",
             )
 
         result = None
+        anim_stop = asyncio.Event()
+        anim_task: Optional[asyncio.Task[None]] = None
         try:
             if not silent_group_generic:
                 try:
@@ -340,7 +343,20 @@ class OwoBot:
                     )
                 except Exception:
                     pass
-            result = await self.downloader.download(url, quality=quality)
+                if status_msg is not None:
+                    anim_task = asyncio.create_task(
+                        self._animate_status(status_msg, platform, anim_stop)
+                    )
+            try:
+                result = await self.downloader.download(url, quality=quality)
+            finally:
+                anim_stop.set()
+                if anim_task is not None:
+                    anim_task.cancel()
+                    try:
+                        await anim_task
+                    except asyncio.CancelledError:
+                        pass
 
             if not result.success or not result.file_path:
                 self.stats.downloads_failed += 1
@@ -363,7 +379,10 @@ class OwoBot:
 
             if status_msg is not None:
                 try:
-                    await status_msg.edit_text(f"⬆️ Sending ({size_label})...")
+                    await status_msg.edit_text(
+                        f"🚀 <code>[▰▰▰▰▰▰▰▰▰▰]</code> <b>Sending ({size_label})...</b>",
+                        parse_mode="HTML",
+                    )
                 except Exception:
                     pass
 
@@ -413,6 +432,50 @@ class OwoBot:
         finally:
             if result is not None:
                 result.cleanup()
+
+    async def _animate_status(
+        self,
+        status_msg,
+        platform: str,
+        stop_event: asyncio.Event,
+        interval: float = 1.6,
+    ) -> None:
+        """Animate the loading bar and spinner while media is downloading."""
+        frames = (
+            ("⠙", "▰▰▰▰▱▱▱▱▱▱", f"Fetching {platform} stream..."),
+            ("⠹", "▰▰▰▰▰▰▱▱▱▱", "Downloading media..."),
+            ("⠸", "▰▰▰▰▰▰▰▰▱▱", "Processing video..."),
+            ("⠼", "▰▰▰▰▰▰▰▰▰▰", "Almost ready..."),
+            ("⠴", "▱▰▰▰▰▰▰▰▰▰", "Polishing quality..."),
+            ("⠦", "▱▱▰▰▰▰▰▰▰▰", "Still working, hang tight..."),
+        )
+        safe_platform = html.escape(platform)
+        idx = 0
+        while not stop_event.is_set() and idx < 24:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+            if stop_event.is_set():
+                break
+
+            spinner, bar, label = frames[idx % len(frames)]
+            idx += 1
+            text = (
+                f"{spinner} <code>[{bar}]</code> <b>{html.escape(label)}</b>\n"
+                f"<i>Source: {safe_platform}</i>"
+            )
+            try:
+                await status_msg.edit_text(text, parse_mode="HTML")
+            except RetryAfter as exc:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=float(exc.retry_after) + 0.5)
+                    break
+                except asyncio.TimeoutError:
+                    continue
+            except Exception:
+                break
 
     @staticmethod
     def _is_permission_error(err: Exception) -> bool:

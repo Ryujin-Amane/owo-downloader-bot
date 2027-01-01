@@ -288,3 +288,28 @@ async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
     )
     assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == 12345
     assert "sent the video to your DM" in status_msg.edit_text.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_loading_status_animation(tmp_path: Path) -> None:
+    import asyncio
+
+    settings = Settings(
+        bot_token="123:ABC",
+        download_dir=tmp_path / "downloads",
+        cache_db_path=tmp_path / "cache.db",
+    )
+    bot = OwoBot(settings=settings, downloader=MagicMock())
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock()
+    stop_event = asyncio.Event()
+
+    task = asyncio.create_task(bot._animate_status(status_msg, "YouTube", stop_event, interval=0.02))
+    await asyncio.sleep(0.09)
+    stop_event.set()
+    await task
+
+    assert status_msg.edit_text.await_count >= 2
+    first_text = status_msg.edit_text.call_args_list[0].args[0]
+    assert "<code>[" in first_text
+    assert "YouTube" in first_text
