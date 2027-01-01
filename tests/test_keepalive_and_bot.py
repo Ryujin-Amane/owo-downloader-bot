@@ -219,7 +219,6 @@ async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
     )
     bot = OwoBot(settings=settings, downloader=mock_downloader)
 
-    # /dl used as a reply to a message containing a YouTube link in a group that blocks bot media
     replied_msg = SimpleNamespace(text="https://youtube.com/shorts/PDGw5ZdBDlk", entities=[], caption=None, caption_entities=[])
     status_msg = MagicMock()
     status_msg.edit_text = AsyncMock()
@@ -228,33 +227,44 @@ async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
     grp_cmd_msg = MagicMock()
     grp_cmd_msg.text = "/dl"
     grp_cmd_msg.reply_to_message = replied_msg
-    grp_cmd_msg.chat = MagicMock(type="supergroup")
+    grp_cmd_msg.chat = MagicMock(id=-100999, type="supergroup")
     grp_cmd_msg.chat.send_action = AsyncMock()
+    grp_cmd_msg.message_thread_id = None
     grp_cmd_msg.reply_text = AsyncMock(return_value=status_msg)
-    grp_cmd_msg.reply_video = AsyncMock(side_effect=TelegramError("Not enough rights to send videos"))
 
     fake_tg_bot = MagicMock()
     fake_tg_bot.username = "OwODownloaderBot"
-    fake_tg_bot.send_video = AsyncMock()
-    fake_tg_bot.send_chat_action = AsyncMock(side_effect=Forbidden("bot can't initiate conversation"))
 
-    # 1. Brand new group user hasn't started the bot in DM -> prompted with Start button
-    new_user_msg = MagicMock()
-    new_user_msg.text = "/dl"
-    new_user_msg.reply_to_message = replied_msg
-    new_user_msg.chat = MagicMock(type="supergroup")
-    new_user_msg.reply_text = AsyncMock()
+    # 1. Group where reply fails ("Message to be replied not found") -> retries direct group send without DM prompt!
+    grp_cmd_msg.reply_video = AsyncMock(side_effect=TelegramError("Message to be replied not found"))
+    fake_tg_bot.send_video = AsyncMock(return_value=SimpleNamespace(video=SimpleNamespace(file_id="GRP_VID_1")))
     await bot.cmd_download(
-        SimpleNamespace(message=new_user_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
+        SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
         SimpleNamespace(args=[], bot=fake_tg_bot),
     )
-    assert mock_downloader.download.await_count == 0
-    prompt_kb = new_user_msg.reply_text.call_args.kwargs["reply_markup"]
+    assert mock_downloader.download.await_count == 1
+    assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == -100999
+
+    # 2. Media-restricted group AND user hasn't started DM yet -> prompts with Start-in-DM button
+    work_dir.mkdir(parents=True, exist_ok=True)
+    video_file.write_bytes(b"SAMPLE_VIDEO_DATA_3")
+    replied_msg2 = SimpleNamespace(text="https://youtube.com/shorts/OTHER_ID", entities=[], caption=None, caption_entities=[])
+    grp_cmd_msg.reply_to_message = replied_msg2
+    grp_cmd_msg.reply_video = AsyncMock(side_effect=TelegramError("Not enough rights to send videos"))
+    fake_tg_bot.send_video = AsyncMock(side_effect=Forbidden("bot can't initiate conversation"))
+
+    await bot.cmd_download(
+        SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
+        SimpleNamespace(args=[], bot=fake_tg_bot),
+    )
+    prompt_kb = status_msg.edit_text.call_args.kwargs["reply_markup"]
     start_url = prompt_kb.inline_keyboard[0][0].url
     assert "https://t.me/OwODownloaderBot?start=dl_" in start_url
     start_token = start_url.split("?start=")[1]
 
-    # 2. User taps the Start button in DM -> marks user started and downloads immediately
+    # 3. User taps that button in DM -> downloads immediately via /start dl_<token>
+    work_dir.mkdir(parents=True, exist_ok=True)
+    video_file.write_bytes(b"SAMPLE_VIDEO_DATA_4")
     dm_start_msg = MagicMock()
     dm_start_msg.chat = MagicMock(type="private")
     dm_start_msg.chat.send_action = AsyncMock()
@@ -264,59 +274,17 @@ async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
         SimpleNamespace(message=dm_start_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
         SimpleNamespace(args=[start_token], bot=fake_tg_bot),
     )
-    assert bot.cache.has_user_started(12345) is True
-    assert mock_downloader.download.await_count == 1
+    assert dm_start_msg.reply_video.await_count == 1
 
-    # 3. Registered user in a group where reply fails ("Message to be replied not found") -> retries direct group send!
+    # 4. Media-restricted group where user HAS started DM -> sends video straight to DM
     work_dir.mkdir(parents=True, exist_ok=True)
-    video_file.write_bytes(b"SAMPLE_VIDEO_DATA_2")
-    replied_msg2 = SimpleNamespace(text="https://youtube.com/shorts/OTHER_ID", entities=[], caption=None, caption_entities=[])
-    grp_cmd_msg.reply_to_message = replied_msg2
-    grp_cmd_msg.chat.id = -100999
-    grp_cmd_msg.message_thread_id = None
-    grp_cmd_msg.reply_video = AsyncMock(side_effect=TelegramError("Message to be replied not found"))
-    fake_tg_bot.send_video = AsyncMock(return_value=SimpleNamespace(video=SimpleNamespace(file_id="GRP_VID_1")))
-
-    await bot.cmd_download(
-        SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
-        SimpleNamespace(args=[], bot=fake_tg_bot),
-    )
-    assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == -100999
-
-    # 4. Registered user runs /dl in a media-restricted group -> falls back to DM upload
-    work_dir.mkdir(parents=True, exist_ok=True)
-    video_file.write_bytes(b"SAMPLE_VIDEO_DATA_3")
+    video_file.write_bytes(b"SAMPLE_VIDEO_DATA_5")
     replied_msg3 = SimpleNamespace(text="https://youtube.com/shorts/THIRD_ID", entities=[], caption=None, caption_entities=[])
     grp_cmd_msg.reply_to_message = replied_msg3
-    grp_cmd_msg.reply_video = AsyncMock(side_effect=TelegramError("Not enough rights to send videos"))
     fake_tg_bot.send_video = AsyncMock()
-
     await bot.cmd_download(
         SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
         SimpleNamespace(args=[], bot=fake_tg_bot),
     )
-
-    assert mock_downloader.download.await_count == 3
-    assert fake_tg_bot.send_video.await_count == 1
     assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == 12345
     assert "sent the video to your DM" in status_msg.edit_text.call_args.args[0]
-
-    # 5. Simulate Render restart (fresh empty cache DB) for a user who previously started the bot in DM:
-    # Telegram's send_chat_action succeeds -> bot remembers user automatically!
-    bot_restarted = OwoBot(
-        settings=Settings(
-            bot_token="123:ABC",
-            download_dir=tmp_path / "downloads_r",
-            cache_db_path=tmp_path / "fresh_cache.db",
-        ),
-        downloader=mock_downloader,
-    )
-    fake_tg_bot.send_chat_action = AsyncMock(return_value=True)
-    ok = await bot_restarted._ensure_group_user_started(
-        SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=77777, is_bot=False)),
-        SimpleNamespace(bot=fake_tg_bot),
-        grp_cmd_msg,
-        "https://youtu.be/abc",
-    )
-    assert ok is True
-    assert bot_restarted.cache.has_user_started(77777) is True

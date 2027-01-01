@@ -9,7 +9,7 @@ from typing import Dict, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ChatAction
-from telegram.error import Forbidden, TelegramError
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -124,10 +124,6 @@ class OwoBot:
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
-        user = getattr(update, "effective_user", None) or getattr(update.message, "from_user", None)
-        if user is not None and not getattr(user, "is_bot", False) and isinstance(getattr(user, "id", None), int):
-            self.cache.mark_user_started(user.id)
-
         args = getattr(context, "args", None) or []
         if args:
             arg = str(args[0])
@@ -166,74 +162,6 @@ class OwoBot:
             parse_mode="HTML",
         )
 
-    async def _ensure_group_user_started(
-        self,
-        update: Update,
-        context: Optional[ContextTypes.DEFAULT_TYPE],
-        message,
-        url: str,
-        mode: str = "best",
-    ) -> bool:
-        """Require group users to have started the bot in DM first; prompt them if not."""
-        chat_type = getattr(getattr(message, "chat", None), "type", "private")
-        user = getattr(update, "effective_user", None) or getattr(message, "from_user", None)
-        user_id = getattr(user, "id", None) if user is not None else None
-
-        if chat_type == "private":
-            if isinstance(user_id, int):
-                self.cache.mark_user_started(user_id)
-            return True
-
-        if chat_type not in {"group", "supergroup"} or not isinstance(user_id, int):
-            return True
-
-        if self.cache.has_user_started(user_id):
-            return True
-
-        # Render free tier wipes /tmp SQLite on redeploy: verify via Telegram DM chat action
-        bot = getattr(context, "bot", None) if context else None
-        send_action_fn = getattr(bot, "send_chat_action", None) if bot else None
-        if callable(send_action_fn):
-            try:
-                res = send_action_fn(chat_id=user_id, action=ChatAction.TYPING)
-                if hasattr(res, "__await__"):
-                    await res
-                    self.cache.mark_user_started(user_id)
-                    return True
-            except Forbidden:
-                pass
-            except TelegramError as exc:
-                err_txt = str(exc).lower()
-                if "initiate" not in err_txt and "blocked" not in err_txt and "not found" not in err_txt:
-                    # Transient network/timeout error -> don't block a potentially valid user
-                    return True
-            except TypeError:
-                pass
-
-        token = self._store_pending_url(url)
-        prefix = "dl_a_" if mode == "audio" else ("dl_q_" if mode == "quality" else "dl_")
-        bot_username = getattr(getattr(context, "bot", None), "username", None) if context else None
-        if bot_username:
-            kb = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "🚀 Start Bot & Download",
-                            url=f"https://t.me/{bot_username}?start={prefix}{token}",
-                        )
-                    ]
-                ]
-            )
-            await message.reply_text(
-                "👋 Please start me in DM first so I can download videos for you!",
-                reply_markup=kb,
-            )
-        else:
-            await message.reply_text(
-                "👋 Please open my DM and tap /start first, then send your link again!"
-            )
-        return False
-
     async def cmd_download(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
@@ -243,8 +171,6 @@ class OwoBot:
                 "Usage: `/dl <url>` (or reply to a link with `/dl`)",
                 parse_mode="Markdown",
             )
-            return
-        if not await self._ensure_group_user_started(update, context, update.message, url, mode="best"):
             return
         await self._process_download(
             update, url, quality="best", explicit_command=True, context=context
@@ -256,8 +182,6 @@ class OwoBot:
         url = self._extract_command_or_reply_url(update, context)
         if not url:
             await update.message.reply_text("Usage: `/audio <url>`", parse_mode="Markdown")
-            return
-        if not await self._ensure_group_user_started(update, context, update.message, url, mode="audio"):
             return
         await self._process_download(
             update, url, quality="audio", explicit_command=True, context=context
@@ -293,8 +217,6 @@ class OwoBot:
         url = self._extract_command_or_reply_url(update, context)
         if not url:
             await update.message.reply_text("Usage: `/quality <url>`", parse_mode="Markdown")
-            return
-        if not await self._ensure_group_user_started(update, context, update.message, url, mode="quality"):
             return
         await self._send_quality_picker(update.message, url)
 
@@ -368,10 +290,6 @@ class OwoBot:
         chat_type = getattr(getattr(message, "chat", None), "type", "private")
         is_group = chat_type in {"group", "supergroup"}
         silent_group_generic = is_group and not explicit_command and detected == Platform.GENERIC
-
-        if not silent_group_generic:
-            if not await self._ensure_group_user_started(update, context, message, url, mode=quality):
-                return
 
         cached = self.cache.get(url, quality)
         if cached:

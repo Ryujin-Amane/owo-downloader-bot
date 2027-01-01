@@ -48,32 +48,7 @@ class FileIdCache:
                 )
                 """
             )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS started_users (
-                    user_id INTEGER PRIMARY KEY,
-                    started_at INTEGER NOT NULL
-                )
-                """
-            )
             conn.commit()
-
-    def mark_user_started(self, user_id: int) -> None:
-        now = int(time.time())
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO started_users (user_id, started_at) VALUES (?, ?)",
-                (int(user_id), now),
-            )
-            conn.commit()
-
-    def has_user_started(self, user_id: int) -> bool:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM started_users WHERE user_id = ?",
-                (int(user_id),),
-            ).fetchone()
-            return row is not None
 
     @staticmethod
     def make_key(url: str, quality: str) -> str:
