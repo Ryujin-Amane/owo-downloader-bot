@@ -26,6 +26,11 @@ from .utils import detect_platform, extract_first_url, format_bytes
 
 logger = logging.getLogger(__name__)
 
+DEVELOPER_ID = 8679906883
+DEVELOPER_KEYBOARD = InlineKeyboardMarkup(
+    [[InlineKeyboardButton("👨‍💻 Developer", url=f"tg://user?id={DEVELOPER_ID}")]]
+)
+
 WELCOME_TEXT = (
     "👋 Welcome to *{bot_name}*!\n\n"
     "Send me any video link from:\n"
@@ -38,7 +43,6 @@ WELCOME_TEXT = (
     "• Just paste a URL to auto-download\n"
     "• `/quality <url>` — choose resolution or MP3\n"
     "• `/audio <url>` — extract MP3 audio\n"
-    "• `/status` — check bot health & uptime\n"
     "• `/help` — show usage guide"
 )
 
@@ -75,7 +79,6 @@ class OwoBot:
         app = ApplicationBuilder().token(self.settings.bot_token).build()
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_help))
-        app.add_handler(CommandHandler("status", self.cmd_status))
         app.add_handler(CommandHandler("audio", self.cmd_audio))
         app.add_handler(CommandHandler("quality", self.cmd_quality))
         app.add_handler(CallbackQueryHandler(self.handle_quality_callback, pattern=r"^dl\|"))
@@ -87,6 +90,7 @@ class OwoBot:
             return
         await update.message.reply_text(
             WELCOME_TEXT.format(bot_name=self.settings.bot_name),
+            reply_markup=DEVELOPER_KEYBOARD,
             parse_mode="Markdown",
         )
 
@@ -95,22 +99,9 @@ class OwoBot:
             return
         await update.message.reply_text(
             HELP_TEXT.format(bot_name=self.settings.bot_name),
+            reply_markup=DEVELOPER_KEYBOARD,
             parse_mode="Markdown",
         )
-
-    async def cmd_status(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.message:
-            return
-        s = self.stats
-        text = (
-            f"🤖 *{self.settings.bot_name} Status*\n"
-            f"• Uptime: `{s.uptime_seconds}s`\n"
-            f"• Downloads OK: `{s.downloads_completed}`\n"
-            f"• Downloads Failed: `{s.downloads_failed}`\n"
-            f"• Self-Pings: `{s.successful_pings}/{s.total_pings}`\n"
-            f"• Last Ping: `{s.last_ping_status or 'pending'}`"
-        )
-        await update.message.reply_text(text, parse_mode="Markdown")
 
     async def cmd_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:

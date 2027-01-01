@@ -106,7 +106,6 @@ python main.py
 | `<paste any URL>` | Auto-downloads best quality under 49 MB |
 | `/quality <url>` | Interactive quality picker (`Best`, `720p`, `480p`, `360p`, `MP3`) |
 | `/audio <url>` | Extracts and sends MP3 audio |
-| `/status` | Shows uptime, download stats, and self-ping health |
 | `/help` | Shows usage guide |
 
 ---

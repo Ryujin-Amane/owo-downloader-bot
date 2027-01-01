@@ -82,11 +82,16 @@ async def test_bot_handlers_and_cache_hit(tmp_path: Path) -> None:
 
     bot = OwoBot(settings=settings, downloader=mock_downloader)
 
-    # /start
+    # /start includes Developer button linking to tg://user?id=8679906883
     start_msg = MagicMock()
     start_msg.reply_text = AsyncMock()
     await bot.cmd_start(SimpleNamespace(message=start_msg), SimpleNamespace(args=[]))
     assert "OWO Downloader Bot" in start_msg.reply_text.call_args.args[0]
+    assert not hasattr(bot, "cmd_status")
+    dev_markup = start_msg.reply_text.call_args.kwargs["reply_markup"]
+    dev_btn = dev_markup.inline_keyboard[0][0]
+    assert "Developer" in dev_btn.text
+    assert dev_btn.url == "tg://user?id=8679906883"
 
     # /quality
     quality_msg = MagicMock()
