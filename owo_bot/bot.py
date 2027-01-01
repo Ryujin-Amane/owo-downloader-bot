@@ -198,7 +198,7 @@ class OwoBot:
         cached = self.cache.get(url, quality)
         if cached:
             try:
-                caption = f"✅ *{cached.title}*\n📦 Cached ({platform} • {cached.engine})"
+                caption = f"✅ *{cached.title}*"
                 if cached.media_type == "audio":
                     await message.reply_audio(audio=cached.file_id, caption=caption, parse_mode="Markdown")
                 else:
@@ -214,7 +214,7 @@ class OwoBot:
                 logger.debug("Cached file_id send failed, re-downloading: %s", exc)
 
         status_msg = await message.reply_text(
-            f"🔍 Fetching *{platform}* media (`{quality}`)...",
+            f"⏳ Downloading from *{platform}*...",
             parse_mode="Markdown",
         )
 
@@ -227,17 +227,18 @@ class OwoBot:
 
             if not result.success or not result.file_path:
                 self.stats.downloads_failed += 1
+                logger.warning("Download failed for %s: %s", url, result.error)
                 await status_msg.edit_text(
-                    f"❌ Could not download from {platform}.\n"
-                    f"Reason: `{result.error or 'Unknown error'}`",
+                    f"❌ Couldn't download this {platform} link.\n"
+                    "Please make sure it's public and try again, or use `/quality <url>` for a smaller resolution.",
                     parse_mode="Markdown",
                 )
                 return
 
             size_label = format_bytes(result.file_size)
-            caption = f"✅ *{result.title}*\n📦 {platform} • {size_label} • via `{result.engine}`"
+            caption = f"✅ *{result.title}*"
 
-            await status_msg.edit_text(f"⬆️ Uploading ({size_label}) to Telegram...")
+            await status_msg.edit_text(f"⬆️ Sending ({size_label})...")
 
             with open(result.file_path, "rb") as media_fp:
                 if result.media_type == "audio":
@@ -266,7 +267,7 @@ class OwoBot:
             self.stats.downloads_failed += 1
             logger.exception("Error processing %s", url)
             try:
-                await status_msg.edit_text(f"⚠️ Unexpected error: `{exc}`", parse_mode="Markdown")
+                await status_msg.edit_text("⚠️ Something went wrong. Please try again.")
             except Exception:
                 pass
         finally:
