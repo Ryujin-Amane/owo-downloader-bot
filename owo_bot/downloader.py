@@ -15,7 +15,7 @@ import re
 import shutil
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin
@@ -39,8 +39,9 @@ DEFAULT_USER_AGENT = (
 class DownloadResult:
     success: bool
     file_path: Optional[Path] = None
+    extra_files: List[Path] = field(default_factory=list)
     work_dir: Optional[Path] = None
-    media_type: str = "video"  # "video" or "audio"
+    media_type: str = "video"  # "video", "audio", "photo", or "photos"
     title: str = "Video"
     engine: str = "yt-dlp"
     file_size: int = 0
@@ -113,7 +114,15 @@ class UniversalDownloader:
                 if result.error:
                     errors.append(f"InstagramFallback: {result.error}")
 
-            # Tier 3c: Generic OpenGraph video fallback (skip major platforms whose og:video is an HTML embed)
+            # Tier 3c: Pinterest video or image fallback
+            if platform == Platform.PINTEREST and quality != "audio":
+                result = await self._try_pinterest_fallback(url, work_dir)
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"PinterestFallback: {result.error}")
+
+            # Tier 3d: Generic OpenGraph video fallback (skip major platforms whose og:video is an HTML embed)
             if quality != "audio" and platform == Platform.GENERIC:
                 result = await self._try_opengraph(url, work_dir)
                 if result.success:
@@ -442,6 +451,28 @@ class UniversalDownloader:
                         )
 
                     data = payload["data"]
+                    images = data.get("images") or []
+                    if images and not is_audio:
+                        downloaded_paths: List[Path] = []
+                        total_size = 0
+                        for idx, img_url in enumerate(images[:10]):
+                            img_path = work_dir / f"tikwm_img_{idx}_{uuid.uuid4().hex[:6]}.jpg"
+                            size = await self._stream_to_file(session, img_url, img_path, allow_images=True)
+                            if size is not None:
+                                downloaded_paths.append(img_path)
+                                total_size += size
+                        if downloaded_paths:
+                            return DownloadResult(
+                                success=True,
+                                file_path=downloaded_paths[0],
+                                extra_files=downloaded_paths,
+                                work_dir=work_dir,
+                                media_type="photo" if len(downloaded_paths) == 1 else "photos",
+                                title=sanitize_filename(data.get("title") or "TikTok Photos"),
+                                engine="tikwm",
+                                file_size=total_size,
+                            )
+
                     media_url = (
                         data.get("music")
                         if is_audio
@@ -557,6 +588,78 @@ class UniversalDownloader:
                     return raw
         return None
 
+    async def _try_pinterest_fallback(self, url: str, work_dir: Path) -> DownloadResult:
+        """Fallback for Pinterest pins (supports both video pins and image pins)."""
+        timeout = aiohttp.ClientTimeout(total=20)
+        headers = {"User-Agent": DEFAULT_USER_AGENT}
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(url, allow_redirects=True) as resp:
+                    if resp.status != 200:
+                        return DownloadResult(success=False, work_dir=work_dir, error=f"HTTP {resp.status}")
+                    page_html = await resp.text(errors="ignore")
+                    title_match = re.search(
+                        r'<meta[^>]+(?:property|name)=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+                        page_html,
+                        re.IGNORECASE,
+                    )
+                    title = sanitize_filename(html.unescape(title_match.group(1))) if title_match else "Pinterest Pin"
+
+                    # 1. Check for Pinterest MP4 video stream
+                    video_match = re.search(
+                        r'(https://v[0-9]*\.pinimg\.com/videos/[^"\'\s<>]+\.mp4)',
+                        page_html,
+                        re.IGNORECASE,
+                    )
+                    if video_match:
+                        video_url = html.unescape(video_match.group(1))
+                        target_path = work_dir / f"pin_{uuid.uuid4().hex[:8]}.mp4"
+                        size = await self._stream_to_file(session, video_url, target_path)
+                        if size is not None:
+                            w, h, d = self._probe_video_metadata(target_path, None, None, None)
+                            return DownloadResult(
+                                success=True,
+                                file_path=target_path,
+                                work_dir=work_dir,
+                                media_type="video",
+                                title=title,
+                                engine="pinterest",
+                                file_size=size,
+                                duration=d,
+                                width=w,
+                                height=h,
+                                direct_url=video_url,
+                            )
+
+                    # 2. Fall back to high-res image pin
+                    img_patterns = [
+                        r'(https://i\.pinimg\.com/originals/[^"\'\s<>]+\.(?:jpg|jpeg|png|webp))',
+                        r'<meta[^>]+(?:property|name)=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                    ]
+                    for pattern in img_patterns:
+                        img_match = re.search(pattern, page_html, re.IGNORECASE)
+                        if img_match:
+                            img_url = html.unescape(img_match.group(1).strip())
+                            ext = "png" if ".png" in img_url.lower() else "jpg"
+                            target_path = work_dir / f"pin_{uuid.uuid4().hex[:8]}.{ext}"
+                            size = await self._stream_to_file(session, img_url, target_path, allow_images=True)
+                            if size is not None:
+                                return DownloadResult(
+                                    success=True,
+                                    file_path=target_path,
+                                    extra_files=[target_path],
+                                    work_dir=work_dir,
+                                    media_type="photo",
+                                    title=title,
+                                    engine="pinterest",
+                                    file_size=size,
+                                    direct_url=img_url,
+                                )
+
+                    return DownloadResult(success=False, work_dir=work_dir, error="No media found in Pinterest pin")
+        except Exception as exc:
+            return DownloadResult(success=False, work_dir=work_dir, error=str(exc))
+
     async def _try_opengraph(self, url: str, work_dir: Path) -> DownloadResult:
         """Fallback for generic web pages exposing og:video or direct video tags."""
         timeout = aiohttp.ClientTimeout(total=20)
@@ -632,16 +735,18 @@ class UniversalDownloader:
         session: aiohttp.ClientSession,
         url: str,
         target_path: Path,
+        allow_images: bool = False,
     ) -> Optional[int]:
         async with session.get(url, headers={"User-Agent": DEFAULT_USER_AGENT}) as resp:
             if resp.status != 200:
                 return None
-            return await self._stream_response_to_file(resp, target_path)
+            return await self._stream_response_to_file(resp, target_path, allow_images=allow_images)
 
     async def _stream_response_to_file(
         self,
         resp: aiohttp.ClientResponse,
         target_path: Path,
+        allow_images: bool = False,
     ) -> Optional[int]:
         content_length = resp.headers.get("Content-Length")
         if content_length and content_length.isdigit():
@@ -649,15 +754,19 @@ class UniversalDownloader:
                 return None
 
         content_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
-        if content_type and not (
-            content_type.startswith("video/")
+        is_allowed = (
+            not content_type
+            or content_type.startswith("video/")
             or content_type.startswith("audio/")
+            or (allow_images and content_type.startswith("image/"))
             or content_type in {"application/octet-stream", "binary/octet-stream"}
-        ):
+        )
+        if not is_allowed:
             logger.debug("Rejecting non-media Content-Type: %s", content_type)
             return None
 
         total = 0
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         with open(target_path, "wb") as f:
             async for chunk in resp.content.iter_chunked(65536):
                 total += len(chunk)

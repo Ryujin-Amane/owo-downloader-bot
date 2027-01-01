@@ -204,3 +204,66 @@ async def test_fallback_to_opengraph_and_size_limit(settings: Settings) -> None:
                     session, f"{base_url}/embed", settings.download_dir / "bad.mp4"
                 )
                 assert bad_size is None
+
+
+@pytest.mark.asyncio
+async def test_pinterest_image_and_tiktok_photos(settings: Settings) -> None:
+    app = web.Application()
+
+    async def handle_pin(_request: web.Request) -> web.Response:
+        return web.Response(
+            text=f'<html><head><meta property="og:title" content="Anime Pin"><meta property="og:image" content="{base_url}/pin.jpg"></head></html>',
+            content_type="text/html",
+        )
+
+    async def handle_img(_request: web.Request) -> web.Response:
+        return web.Response(body=b"JPEG_BYTES", content_type="image/jpeg")
+
+    async def handle_tikwm_photos(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "code": 0,
+                "data": {
+                    "title": "TikTok Slideshow",
+                    "images": [f"{base_url}/pin.jpg", f"{base_url}/pin.jpg"],
+                },
+            }
+        )
+
+    app.router.add_get("/pin", handle_pin)
+    app.router.add_get("/pin.jpg", handle_img)
+    app.router.add_get("/tikwm_photos", handle_tikwm_photos)
+
+    async with TestServer(app) as server:
+        base_url = str(server.make_url("")).rstrip("/")
+        dl = UniversalDownloader(settings)
+
+        # Pinterest image pin
+        pin_res = await dl._try_pinterest_fallback(f"{base_url}/pin", settings.download_dir / "p")
+        try:
+            assert pin_res.success is True
+            assert pin_res.media_type == "photo"
+            assert pin_res.engine == "pinterest"
+            assert pin_res.file_size == len(b"JPEG_BYTES")
+        finally:
+            pin_res.cleanup()
+
+        # TikTok photo slideshow
+        import aiohttp
+
+        orig_get = aiohttp.ClientSession.get
+
+        def patched_get(self, url, *args, **kwargs):
+            if str(url).startswith("https://www.tikwm.com/api/"):
+                url = f"{base_url}/tikwm_photos"
+            return orig_get(self, url, *args, **kwargs)
+
+        (settings.download_dir / "t").mkdir(parents=True, exist_ok=True)
+        with patch.object(aiohttp.ClientSession, "get", patched_get):
+            tik_res = await dl._try_tikwm("https://vm.tiktok.com/abc/", "best", settings.download_dir / "t")
+            try:
+                assert tik_res.success is True
+                assert tik_res.media_type == "photos"
+                assert len(tik_res.extra_files) == 2
+            finally:
+                tik_res.cleanup()

@@ -20,6 +20,7 @@ class Platform(str, Enum):
     FACEBOOK = "Facebook"
     TWITTER = "X / Twitter"
     REDDIT = "Reddit"
+    PINTEREST = "Pinterest"
     GENERIC = "Web"
 
 
@@ -30,6 +31,7 @@ _PLATFORM_DOMAINS = {
     Platform.FACEBOOK: ("facebook.com", "fb.watch", "fb.com", "m.facebook.com"),
     Platform.TWITTER: ("twitter.com", "x.com", "fxtwitter.com", "vxtwitter.com"),
     Platform.REDDIT: ("reddit.com", "redd.it", "v.redd.it"),
+    Platform.PINTEREST: ("pinterest.com", "pin.it", "pinterest.co.uk", "pinterest.ca"),
 }
 
 

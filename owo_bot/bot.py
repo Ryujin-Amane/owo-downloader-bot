@@ -7,7 +7,7 @@ import logging
 import uuid
 from typing import Dict, Optional
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -204,6 +204,8 @@ class OwoBot:
                 caption = f"✅ <b>{html.escape(cached.title)}</b>"
                 if cached.media_type == "audio":
                     await message.reply_audio(audio=cached.file_id, caption=caption, parse_mode="HTML")
+                elif cached.media_type == "photo":
+                    await message.reply_photo(photo=cached.file_id, caption=caption, parse_mode="HTML")
                 else:
                     await message.reply_video(
                         video=cached.file_id,
@@ -242,33 +244,61 @@ class OwoBot:
 
             await status_msg.edit_text(f"⬆️ Sending ({size_label})...")
 
-            with open(result.file_path, "rb") as media_fp:
-                if result.media_type == "audio":
-                    sent = await message.reply_audio(
-                        audio=media_fp,
-                        title=result.title,
+            if result.media_type == "photos" and result.extra_files:
+                media_group = []
+                opened_files = []
+                try:
+                    for idx, img_path in enumerate(result.extra_files[:10]):
+                        fp = open(img_path, "rb")
+                        opened_files.append(fp)
+                        media_group.append(
+                            InputMediaPhoto(
+                                media=fp,
+                                caption=caption if idx == 0 else None,
+                                parse_mode="HTML" if idx == 0 else None,
+                            )
+                        )
+                    await message.reply_media_group(media=media_group)
+                finally:
+                    for fp in opened_files:
+                        fp.close()
+            elif result.media_type == "photo":
+                with open(result.file_path, "rb") as media_fp:
+                    sent = await message.reply_photo(
+                        photo=media_fp,
                         caption=caption,
                         parse_mode="HTML",
                     )
-                    if sent.audio:
-                        self.cache.set(url, quality, sent.audio.file_id, "audio", result.title, result.engine)
-                else:
-                    video_kwargs: Dict[str, object] = {
-                        "video": media_fp,
-                        "caption": caption,
-                        "supports_streaming": True,
-                        "parse_mode": "HTML",
-                    }
-                    if result.width:
-                        video_kwargs["width"] = result.width
-                    if result.height:
-                        video_kwargs["height"] = result.height
-                    if result.duration:
-                        video_kwargs["duration"] = result.duration
+                    if sent.photo:
+                        self.cache.set(url, quality, sent.photo[-1].file_id, "photo", result.title, result.engine)
+            else:
+                with open(result.file_path, "rb") as media_fp:
+                    if result.media_type == "audio":
+                        sent = await message.reply_audio(
+                            audio=media_fp,
+                            title=result.title,
+                            caption=caption,
+                            parse_mode="HTML",
+                        )
+                        if sent.audio:
+                            self.cache.set(url, quality, sent.audio.file_id, "audio", result.title, result.engine)
+                    else:
+                        video_kwargs: Dict[str, object] = {
+                            "video": media_fp,
+                            "caption": caption,
+                            "supports_streaming": True,
+                            "parse_mode": "HTML",
+                        }
+                        if result.width:
+                            video_kwargs["width"] = result.width
+                        if result.height:
+                            video_kwargs["height"] = result.height
+                        if result.duration:
+                            video_kwargs["duration"] = result.duration
 
-                    sent = await message.reply_video(**video_kwargs)
-                    if sent.video:
-                        self.cache.set(url, quality, sent.video.file_id, "video", result.title, result.engine)
+                        sent = await message.reply_video(**video_kwargs)
+                        if sent.video:
+                            self.cache.set(url, quality, sent.video.file_id, "video", result.title, result.engine)
 
             self.stats.downloads_completed += 1
             await status_msg.delete()
