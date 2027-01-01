@@ -31,8 +31,9 @@ async def test_keepalive_endpoints_and_self_ping(tmp_path: Path) -> None:
     async with TestClient(TestServer(app)) as client:
         resp_root = await client.get("/")
         assert resp_root.status == 200
-        data_root = await resp_root.json()
-        assert data_root["service"] == "OWO Downloader Bot"
+        assert "text/html" in resp_root.headers.get("Content-Type", "")
+        html_body = await resp_root.text()
+        assert "OWO Downloader Bot" in html_body
 
         resp_health = await client.get("/health")
         assert resp_health.status == 200

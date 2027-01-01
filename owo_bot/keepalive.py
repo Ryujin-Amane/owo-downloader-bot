@@ -76,13 +76,140 @@ class KeepAliveServer:
         return app
 
     async def _handle_root(self, _request: web.Request) -> web.Response:
-        return web.json_response(
-            {
-                "service": self.settings.bot_name,
-                "status": "running",
-                "uptime_seconds": self.stats.uptime_seconds,
-            }
-        )
+        s = self.stats
+        html_page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{s.bot_name}</title>
+  <style>
+    :root {{
+      --bg: #090d16;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --green: #34d399;
+    }}
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #111b2e 0%, var(--bg) 60%);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }}
+    .card {{
+      width: 100%;
+      max-width: 540px;
+      background: rgba(17, 24, 39, 0.88);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(12px);
+    }}
+    .header {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+    }}
+    .title {{ font-size: 1.4rem; font-weight: 700; letter-spacing: -0.02em; }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: rgba(52, 211, 153, 0.14);
+      color: var(--green);
+      border: 1px solid rgba(52, 211, 153, 0.3);
+    }}
+    .dot {{
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+    }}
+    .sub {{ color: var(--muted); font-size: 0.92rem; line-height: 1.5; margin-bottom: 22px; }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+      margin-bottom: 22px;
+    }}
+    .stat {{
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+    }}
+    .stat-label {{ font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }}
+    .stat-value {{ font-size: 1.25rem; font-weight: 700; margin-top: 4px; color: var(--accent); }}
+    .platforms {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }}
+    .pill {{
+      font-size: 0.8rem;
+      padding: 6px 11px;
+      border-radius: 10px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      color: var(--text);
+    }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <div class="title">🎬 {s.bot_name}</div>
+      <div class="badge"><span class="dot"></span>Online</div>
+    </div>
+    <p class="sub">
+      Universal Telegram video &amp; audio downloader. Paste any link in Telegram for instant downloads.
+    </p>
+    <div class="grid">
+      <div class="stat">
+        <div class="stat-label">Uptime</div>
+        <div class="stat-value">{s.uptime_seconds}s</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Completed</div>
+        <div class="stat-value">{s.downloads_completed}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Keep-Alive Pings</div>
+        <div class="stat-value">{s.successful_pings}/{s.total_pings}</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Last Ping</div>
+        <div class="stat-value">{s.last_ping_status or "Ready"}</div>
+      </div>
+    </div>
+    <div class="platforms">
+      <span class="pill">YouTube</span>
+      <span class="pill">TikTok</span>
+      <span class="pill">Instagram</span>
+      <span class="pill">Facebook</span>
+      <span class="pill">X / Twitter</span>
+      <span class="pill">Pinterest</span>
+      <span class="pill">Reddit</span>
+      <span class="pill">1000+ Sites</span>
+    </div>
+  </main>
+</body>
+</html>"""
+        return web.Response(text=html_page, content_type="text/html")
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "bot": self.settings.bot_name})

@@ -33,27 +33,29 @@ DEVELOPER_KEYBOARD = InlineKeyboardMarkup(
 )
 
 WELCOME_TEXT = (
-    "👋 Welcome to *{bot_name}*!\n\n"
-    "Send me any video link from:\n"
-    "• YouTube & YouTube Shorts\n"
-    "• TikTok (no watermark)\n"
-    "• Instagram Reels & Posts\n"
-    "• Facebook Videos & Reels\n"
-    "• X / Twitter, Reddit & 1000+ other sites\n\n"
-    "*Commands:*\n"
-    "• Just paste a URL to auto-download\n"
-    "• `/quality <url>` — choose resolution or MP3\n"
-    "• `/audio <url>` — extract MP3 audio\n"
-    "• `/help` — show usage guide"
+    "🎬 <b>{bot_name}</b>\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "Drop any video link and I'll send it right back.\n\n"
+    "<b>Supported Platforms</b>\n"
+    "▸ YouTube &amp; Shorts\n"
+    "▸ TikTok (no watermark)\n"
+    "▸ Instagram Reels &amp; Posts\n"
+    "▸ Facebook &amp; Reels\n"
+    "▸ X / Twitter, Pinterest, Reddit &amp; 1000+ sites\n\n"
+    "<b>Commands</b>\n"
+    "▸ Paste any URL — instant download\n"
+    "▸ <code>/quality &lt;url&gt;</code> — pick resolution or MP3\n"
+    "▸ <code>/audio &lt;url&gt;</code> — extract MP3 audio\n"
+    "▸ <code>/help</code> — usage guide"
 )
 
 HELP_TEXT = (
-    "📖 *{bot_name} Help*\n\n"
-    "1. *Quick Download:* Paste any video URL directly in chat.\n"
-    "2. *Choose Quality:* Use `/quality <url>` to pick 720p, 480p, 360p, or Audio MP3.\n"
-    "3. *Audio Only:* Use `/audio <url>` to download MP3 audio.\n\n"
-    "ℹ️ *Note:* Telegram's Bot API limits uploads to 50 MB. "
-    "If a video is larger, the bot automatically selects a smaller stream or compresses it."
+    "📖 <b>{bot_name} — Guide</b>\n"
+    "━━━━━━━━━━━━━━━━━━━━\n"
+    "1️⃣ <b>Instant Download:</b> Paste any link directly.\n"
+    "2️⃣ <b>Pick Resolution:</b> <code>/quality &lt;url&gt;</code>\n"
+    "3️⃣ <b>Audio Only:</b> <code>/audio &lt;url&gt;</code>\n\n"
+    "<i>Note: Telegram limits bot uploads to 50 MB — larger videos are auto-fitted or can be downloaded at 480p/360p via /quality.</i>"
 )
 
 
@@ -90,18 +92,18 @@ class OwoBot:
         if not update.message:
             return
         await update.message.reply_text(
-            WELCOME_TEXT.format(bot_name=self.settings.bot_name),
+            WELCOME_TEXT.format(bot_name=html.escape(self.settings.bot_name)),
             reply_markup=DEVELOPER_KEYBOARD,
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
 
     async def cmd_help(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
         await update.message.reply_text(
-            HELP_TEXT.format(bot_name=self.settings.bot_name),
+            HELP_TEXT.format(bot_name=html.escape(self.settings.bot_name)),
             reply_markup=DEVELOPER_KEYBOARD,
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
 
     async def cmd_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
