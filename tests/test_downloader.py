@@ -150,9 +150,16 @@ async def test_fallback_to_opengraph_and_size_limit(settings: Settings) -> None:
             content_type="video/mp4",
         )
 
+    async def handle_html_embed(_request: web.Request) -> web.Response:
+        return web.Response(
+            text="<html><body>YouTube Embed Page</body></html>",
+            content_type="text/html",
+        )
+
     app.router.add_get("/post", handle_post)
     app.router.add_get("/media/vid.mp4", handle_vid)
     app.router.add_get("/big", handle_big)
+    app.router.add_get("/embed", handle_html_embed)
 
     async with TestServer(app) as server:
         base_url = str(server.make_url("")).rstrip("/")
@@ -180,3 +187,12 @@ async def test_fallback_to_opengraph_and_size_limit(settings: Settings) -> None:
 
             oversized = await dl.download(f"{base_url}/big", quality="best")
             assert oversized.success is False
+
+            # HTML responses (like YouTube /embed/ pages) must never be saved as video
+            import aiohttp
+
+            async with aiohttp.ClientSession() as session:
+                bad_size = await dl._stream_to_file(
+                    session, f"{base_url}/embed", settings.download_dir / "bad.mp4"
+                )
+                assert bad_size is None

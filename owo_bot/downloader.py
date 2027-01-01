@@ -103,8 +103,8 @@ class UniversalDownloader:
                 if result.error:
                     errors.append(f"TikWM: {result.error}")
 
-            # Tier 3b: Generic OpenGraph video fallback (for non-audio requests)
-            if quality != "audio":
+            # Tier 3b: Generic OpenGraph video fallback (skip major platforms whose og:video is an HTML embed)
+            if quality != "audio" and platform == Platform.GENERIC:
                 result = await self._try_opengraph(url, work_dir)
                 if result.success:
                     return result
@@ -150,10 +150,18 @@ class UniversalDownloader:
             "fragment_retries": 2,
             "socket_timeout": 20,
             "http_headers": {"User-Agent": DEFAULT_USER_AGENT},
-            "extractor_args": {
-                "youtube": {"player_client": ["android", "web"]},
-            },
+            "remote_components": ["ejs:github"],
         }
+
+        js_runtimes: Dict[str, Dict[str, str]] = {}
+        deno_path = shutil.which("deno")
+        node_path = shutil.which("node")
+        if deno_path:
+            js_runtimes["deno"] = {"path": deno_path}
+        if node_path:
+            js_runtimes["node"] = {"path": node_path}
+        if js_runtimes:
+            ydl_opts["js_runtimes"] = js_runtimes
 
         if self._cookies_path:
             ydl_opts["cookiefile"] = self._cookies_path
@@ -487,6 +495,15 @@ class UniversalDownloader:
         if content_length and content_length.isdigit():
             if int(content_length) > self.settings.max_file_size_bytes:
                 return None
+
+        content_type = resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if content_type and not (
+            content_type.startswith("video/")
+            or content_type.startswith("audio/")
+            or content_type in {"application/octet-stream", "binary/octet-stream"}
+        ):
+            logger.debug("Rejecting non-media Content-Type: %s", content_type)
+            return None
 
         total = 0
         with open(target_path, "wb") as f:
