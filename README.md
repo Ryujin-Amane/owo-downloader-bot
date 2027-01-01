@@ -73,7 +73,7 @@ Render Free Web Services spin down after **15 minutes** of no inbound HTTP traff
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/<your-username>/owo-downloader-bot.git
+git clone https://github.com/Ryujin-Amane/owo-downloader-bot.git
 cd owo-downloader-bot
 
 # 2. Create virtual environment & install dependencies
