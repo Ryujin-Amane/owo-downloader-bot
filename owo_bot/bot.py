@@ -357,27 +357,32 @@ class OwoBot:
         if cached:
             try:
                 caption = f"✅ <b>{html.escape(cached.title)}</b>"
-                if cached.media_type == "audio":
-                    await message.reply_audio(audio=cached.file_id, caption=caption, parse_mode="HTML")
-                elif cached.media_type == "photo":
-                    await message.reply_photo(photo=cached.file_id, caption=caption, parse_mode="HTML")
-                else:
-                    await message.reply_video(
-                        video=cached.file_id,
-                        caption=caption,
-                        supports_streaming=True,
-                        parse_mode="HTML",
-                    )
+                await self._send_cached_to_chat(message, context, cached, caption, use_reply=True)
                 self.stats.downloads_completed += 1
                 return
             except TelegramError as exc:
-                # If group restricts media uploads, deliver to user's DM or show one-tap DM button
-                if is_group and await self._deliver_via_dm_fallback(
-                    update, context, message, url, cached.file_id, cached.media_type, cached.title
-                ):
-                    self.stats.downloads_completed += 1
-                    return
-                logger.debug("Cached file_id send failed, re-downloading: %s", exc)
+                self.stats.last_error = f"CachedGroupSend: {exc}"
+                logger.warning("Cached send failed in chat %s: %s", getattr(getattr(message, "chat", None), "id", "?"), exc)
+                err_lower = str(exc).lower()
+                # Expired/invalid file_id -> fall through and re-download
+                if "wrong file identifier" in err_lower or "file_id" in err_lower:
+                    pass
+                elif is_group:
+                    # Retry directly to group chat without reply_to_message_id (handles deleted msg / topic issues)
+                    if not self._is_permission_error(exc):
+                        try:
+                            await self._send_cached_to_chat(message, context, cached, caption, use_reply=False)
+                            self.stats.downloads_completed += 1
+                            return
+                        except TelegramError as direct_err:
+                            self.stats.last_error = f"CachedDirectGroupSend: {direct_err}"
+                            logger.warning("Cached direct group send failed: %s", direct_err)
+                            exc = direct_err
+                    if self._is_permission_error(exc) and await self._deliver_via_dm_fallback(
+                        update, context, message, url, cached.file_id, cached.media_type, cached.title
+                    ):
+                        self.stats.downloads_completed += 1
+                        return
             except Exception as exc:
                 logger.debug("Cached file_id send failed, re-downloading: %s", exc)
 
@@ -425,68 +430,32 @@ class OwoBot:
                     pass
 
             try:
-                if result.media_type == "photos" and result.extra_files:
-                    media_group = []
-                    opened_files = []
-                    try:
-                        for idx, img_path in enumerate(result.extra_files[:10]):
-                            fp = open(img_path, "rb")
-                            opened_files.append(fp)
-                            media_group.append(
-                                InputMediaPhoto(
-                                    media=fp,
-                                    caption=caption if idx == 0 else None,
-                                    parse_mode="HTML" if idx == 0 else None,
-                                )
-                            )
-                        await message.reply_media_group(media=media_group)
-                    finally:
-                        for fp in opened_files:
-                            fp.close()
-                elif result.media_type == "photo":
-                    with open(result.file_path, "rb") as media_fp:
-                        sent = await message.reply_photo(
-                            photo=media_fp,
-                            caption=caption,
-                            parse_mode="HTML",
-                        )
-                        if sent.photo:
-                            self.cache.set(url, quality, sent.photo[-1].file_id, "photo", result.title, result.engine)
-                else:
-                    with open(result.file_path, "rb") as media_fp:
-                        if result.media_type == "audio":
-                            sent = await message.reply_audio(
-                                audio=media_fp,
-                                title=result.title,
-                                caption=caption,
-                                parse_mode="HTML",
-                            )
-                            if sent.audio:
-                                self.cache.set(url, quality, sent.audio.file_id, "audio", result.title, result.engine)
-                        else:
-                            video_kwargs: Dict[str, object] = {
-                                "video": media_fp,
-                                "caption": caption,
-                                "supports_streaming": True,
-                                "parse_mode": "HTML",
-                            }
-                            if result.width:
-                                video_kwargs["width"] = result.width
-                            if result.height:
-                                video_kwargs["height"] = result.height
-                            if result.duration:
-                                video_kwargs["duration"] = result.duration
-
-                            sent = await message.reply_video(**video_kwargs)
-                            if sent.video:
-                                self.cache.set(url, quality, sent.video.file_id, "video", result.title, result.engine)
+                await self._send_result_to_chat(message, context, result, url, quality, caption, use_reply=True)
             except TelegramError as send_err:
-                if is_group and await self._deliver_file_via_dm_fallback(
-                    update, context, message, url, result, caption, status_msg
-                ):
-                    self.stats.downloads_completed += 1
-                    return
-                raise send_err
+                self.stats.last_error = f"GroupSend: {send_err}"
+                logger.warning("Upload failed in chat %s: %s", getattr(getattr(message, "chat", None), "id", "?"), send_err)
+                if is_group:
+                    final_err = send_err
+                    if not self._is_permission_error(send_err):
+                        try:
+                            await self._send_result_to_chat(
+                                message, context, result, url, quality, caption, use_reply=False
+                            )
+                            final_err = None
+                        except TelegramError as direct_err:
+                            self.stats.last_error = f"GroupDirectSend: {direct_err}"
+                            logger.warning("Direct group upload failed: %s", direct_err)
+                            final_err = direct_err
+
+                    if final_err is not None:
+                        if self._is_permission_error(final_err) and await self._deliver_file_via_dm_fallback(
+                            update, context, message, url, result, caption, status_msg
+                        ):
+                            self.stats.downloads_completed += 1
+                            return
+                        raise final_err
+                else:
+                    raise send_err
 
             self.stats.downloads_completed += 1
             if status_msg is not None:
@@ -506,6 +475,154 @@ class OwoBot:
         finally:
             if result is not None:
                 result.cleanup()
+
+    @staticmethod
+    def _is_permission_error(err: Exception) -> bool:
+        msg = str(err).lower()
+        return any(
+            kw in msg
+            for kw in (
+                "right",
+                "rights",
+                "forbidden",
+                "restricted",
+                "permission",
+                "chat_send_",
+                "have no",
+                "not enough",
+            )
+        )
+
+    async def _send_cached_to_chat(
+        self,
+        message,
+        context: Optional[ContextTypes.DEFAULT_TYPE],
+        cached,
+        caption: str,
+        use_reply: bool = True,
+    ) -> None:
+        if use_reply:
+            if cached.media_type == "audio":
+                await message.reply_audio(audio=cached.file_id, caption=caption, parse_mode="HTML")
+            elif cached.media_type == "photo":
+                await message.reply_photo(photo=cached.file_id, caption=caption, parse_mode="HTML")
+            else:
+                await message.reply_video(
+                    video=cached.file_id,
+                    caption=caption,
+                    supports_streaming=True,
+                    parse_mode="HTML",
+                )
+            return
+
+        bot = getattr(context, "bot", None) if context else None
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if not bot or chat_id is None:
+            raise TelegramError("Cannot send direct message without bot/chat_id")
+        thread_id = getattr(message, "message_thread_id", None)
+        extra: Dict[str, object] = {"caption": caption, "parse_mode": "HTML"}
+        if thread_id is not None:
+            extra["message_thread_id"] = thread_id
+
+        if cached.media_type == "audio":
+            await bot.send_audio(chat_id=chat_id, audio=cached.file_id, **extra)
+        elif cached.media_type == "photo":
+            await bot.send_photo(chat_id=chat_id, photo=cached.file_id, **extra)
+        else:
+            await bot.send_video(chat_id=chat_id, video=cached.file_id, supports_streaming=True, **extra)
+
+    async def _send_result_to_chat(
+        self,
+        message,
+        context: Optional[ContextTypes.DEFAULT_TYPE],
+        result,
+        url: str,
+        quality: str,
+        caption: str,
+        use_reply: bool = True,
+    ) -> None:
+        bot = getattr(context, "bot", None) if context else None
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        thread_id = getattr(message, "message_thread_id", None)
+        direct_extra: Dict[str, object] = {}
+        if thread_id is not None:
+            direct_extra["message_thread_id"] = thread_id
+
+        if not use_reply and (not bot or chat_id is None):
+            raise TelegramError("Cannot send direct message without bot/chat_id")
+
+        if result.media_type == "photos" and result.extra_files:
+            media_group = []
+            opened_files = []
+            try:
+                for idx, img_path in enumerate(result.extra_files[:10]):
+                    fp = open(img_path, "rb")
+                    opened_files.append(fp)
+                    media_group.append(
+                        InputMediaPhoto(
+                            media=fp,
+                            caption=caption if idx == 0 else None,
+                            parse_mode="HTML" if idx == 0 else None,
+                        )
+                    )
+                if use_reply:
+                    await message.reply_media_group(media=media_group)
+                else:
+                    await bot.send_media_group(chat_id=chat_id, media=media_group, **direct_extra)
+            finally:
+                for fp in opened_files:
+                    fp.close()
+            return
+
+        if result.media_type == "photo":
+            with open(result.file_path, "rb") as media_fp:
+                if use_reply:
+                    sent = await message.reply_photo(photo=media_fp, caption=caption, parse_mode="HTML")
+                else:
+                    sent = await bot.send_photo(
+                        chat_id=chat_id, photo=media_fp, caption=caption, parse_mode="HTML", **direct_extra
+                    )
+                if sent.photo:
+                    self.cache.set(url, quality, sent.photo[-1].file_id, "photo", result.title, result.engine)
+            return
+
+        with open(result.file_path, "rb") as media_fp:
+            if result.media_type == "audio":
+                if use_reply:
+                    sent = await message.reply_audio(
+                        audio=media_fp, title=result.title, caption=caption, parse_mode="HTML"
+                    )
+                else:
+                    sent = await bot.send_audio(
+                        chat_id=chat_id,
+                        audio=media_fp,
+                        title=result.title,
+                        caption=caption,
+                        parse_mode="HTML",
+                        **direct_extra,
+                    )
+                if sent.audio:
+                    self.cache.set(url, quality, sent.audio.file_id, "audio", result.title, result.engine)
+            else:
+                video_kwargs: Dict[str, object] = {
+                    "video": media_fp,
+                    "caption": caption,
+                    "supports_streaming": True,
+                    "parse_mode": "HTML",
+                }
+                if result.width:
+                    video_kwargs["width"] = result.width
+                if result.height:
+                    video_kwargs["height"] = result.height
+                if result.duration:
+                    video_kwargs["duration"] = result.duration
+
+                if use_reply:
+                    sent = await message.reply_video(**video_kwargs)
+                else:
+                    sent = await bot.send_video(chat_id=chat_id, **video_kwargs, **direct_extra)
+                if sent.video:
+                    self.cache.set(url, quality, sent.video.file_id, "video", result.title, result.engine)
 
     async def _deliver_via_dm_fallback(
         self,

@@ -266,18 +266,36 @@ async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
     assert bot.cache.has_user_started(12345) is True
     assert mock_downloader.download.await_count == 1
 
-    # 3. Now registered user runs /dl in a media-restricted group -> falls back to DM upload
+    # 3. Registered user in a group where reply fails ("Message to be replied not found") -> retries direct group send!
     work_dir.mkdir(parents=True, exist_ok=True)
     video_file.write_bytes(b"SAMPLE_VIDEO_DATA_2")
     replied_msg2 = SimpleNamespace(text="https://youtube.com/shorts/OTHER_ID", entities=[], caption=None, caption_entities=[])
     grp_cmd_msg.reply_to_message = replied_msg2
+    grp_cmd_msg.chat.id = -100999
+    grp_cmd_msg.message_thread_id = None
+    grp_cmd_msg.reply_video = AsyncMock(side_effect=TelegramError("Message to be replied not found"))
+    fake_tg_bot.send_video = AsyncMock(return_value=SimpleNamespace(video=SimpleNamespace(file_id="GRP_VID_1")))
+
+    await bot.cmd_download(
+        SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
+        SimpleNamespace(args=[], bot=fake_tg_bot),
+    )
+    assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == -100999
+
+    # 4. Registered user runs /dl in a media-restricted group -> falls back to DM upload
+    work_dir.mkdir(parents=True, exist_ok=True)
+    video_file.write_bytes(b"SAMPLE_VIDEO_DATA_3")
+    replied_msg3 = SimpleNamespace(text="https://youtube.com/shorts/THIRD_ID", entities=[], caption=None, caption_entities=[])
+    grp_cmd_msg.reply_to_message = replied_msg3
+    grp_cmd_msg.reply_video = AsyncMock(side_effect=TelegramError("Not enough rights to send videos"))
+    fake_tg_bot.send_video = AsyncMock()
 
     await bot.cmd_download(
         SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
         SimpleNamespace(args=[], bot=fake_tg_bot),
     )
 
-    assert mock_downloader.download.await_count == 2
+    assert mock_downloader.download.await_count == 3
     assert fake_tg_bot.send_video.await_count == 1
     assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == 12345
     assert "sent the video to your DM" in status_msg.edit_text.call_args.args[0]
