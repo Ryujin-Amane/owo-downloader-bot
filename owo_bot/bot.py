@@ -9,7 +9,7 @@ from typing import Dict, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ChatAction
-from telegram.error import TelegramError
+from telegram.error import Forbidden, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -189,6 +189,26 @@ class OwoBot:
 
         if self.cache.has_user_started(user_id):
             return True
+
+        # Render free tier wipes /tmp SQLite on redeploy: verify via Telegram DM chat action
+        bot = getattr(context, "bot", None) if context else None
+        send_action_fn = getattr(bot, "send_chat_action", None) if bot else None
+        if callable(send_action_fn):
+            try:
+                res = send_action_fn(chat_id=user_id, action=ChatAction.TYPING)
+                if hasattr(res, "__await__"):
+                    await res
+                    self.cache.mark_user_started(user_id)
+                    return True
+            except Forbidden:
+                pass
+            except TelegramError as exc:
+                err_txt = str(exc).lower()
+                if "initiate" not in err_txt and "blocked" not in err_txt and "not found" not in err_txt:
+                    # Transient network/timeout error -> don't block a potentially valid user
+                    return True
+            except TypeError:
+                pass
 
         token = self._store_pending_url(url)
         prefix = "dl_a_" if mode == "audio" else ("dl_q_" if mode == "quality" else "dl_")

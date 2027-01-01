@@ -189,7 +189,7 @@ async def test_group_chat_filtering(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
-    from telegram.error import TelegramError
+    from telegram.error import Forbidden, TelegramError
 
     settings = Settings(
         bot_token="123:ABC",
@@ -236,6 +236,7 @@ async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
     fake_tg_bot = MagicMock()
     fake_tg_bot.username = "OwODownloaderBot"
     fake_tg_bot.send_video = AsyncMock()
+    fake_tg_bot.send_chat_action = AsyncMock(side_effect=Forbidden("bot can't initiate conversation"))
 
     # 1. Brand new group user hasn't started the bot in DM -> prompted with Start button
     new_user_msg = MagicMock()
@@ -299,3 +300,23 @@ async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
     assert fake_tg_bot.send_video.await_count == 1
     assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == 12345
     assert "sent the video to your DM" in status_msg.edit_text.call_args.args[0]
+
+    # 5. Simulate Render restart (fresh empty cache DB) for a user who previously started the bot in DM:
+    # Telegram's send_chat_action succeeds -> bot remembers user automatically!
+    bot_restarted = OwoBot(
+        settings=Settings(
+            bot_token="123:ABC",
+            download_dir=tmp_path / "downloads_r",
+            cache_db_path=tmp_path / "fresh_cache.db",
+        ),
+        downloader=mock_downloader,
+    )
+    fake_tg_bot.send_chat_action = AsyncMock(return_value=True)
+    ok = await bot_restarted._ensure_group_user_started(
+        SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=77777, is_bot=False)),
+        SimpleNamespace(bot=fake_tg_bot),
+        grp_cmd_msg,
+        "https://youtu.be/abc",
+    )
+    assert ok is True
+    assert bot_restarted.cache.has_user_started(77777) is True
