@@ -82,7 +82,7 @@ class UniversalDownloader:
         return None
 
     async def download(self, url: str, quality: str = "best") -> DownloadResult:
-        """Download media from any supported URL using tiered fallback engines."""
+        """Download media from any supported URL using tiered fallback engines + auto-retry."""
         async with self._semaphore:
             work_dir = self.settings.download_dir / uuid.uuid4().hex[:12]
             work_dir.mkdir(parents=True, exist_ok=True)
@@ -90,89 +90,15 @@ class UniversalDownloader:
             platform = detect_platform(url)
             errors: List[str] = []
 
-            # Tier 1: yt-dlp
-            result = await self._try_ytdlp(url, quality, work_dir)
+            result = await self._run_pipeline(url, quality, work_dir, platform, errors)
             if result.success:
                 return result
-            if result.error:
-                errors.append(f"yt-dlp: {result.error}")
 
-            # Tier 1b: YouTube alternate pipelines (Invidious proxy first for datacenter IPs, then android_vr & pytubefix)
-            if platform == Platform.YOUTUBE:
-                result = await self._try_invidious(url, quality, work_dir)
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"Invidious: {result.error}")
-
-                result = await self._try_ytdlp(
-                    url, quality, work_dir, player_clients=["android_vr"]
-                )
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"yt-dlp(android_vr): {result.error}")
-
-                result = await self._try_pytubefix(url, quality, work_dir)
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"pytubefix: {result.error}")
-
-            # Tier 2: Cobalt API
-            result = await self._try_cobalt(url, quality, work_dir)
-            if result.success:
-                return result
-            if result.error:
-                errors.append(f"Cobalt: {result.error}")
-
-            # Tier 3a: TikTok TikWM fallback
-            if platform == Platform.TIKTOK:
-                result = await self._try_tikwm(url, quality, work_dir)
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"TikWM: {result.error}")
-
-            # Tier 3b: Instagram embed / mirror fallback (for datacenter IPs)
-            if platform == Platform.INSTAGRAM and quality != "audio":
-                result = await self._try_instagram_fallback(url, work_dir)
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"InstagramFallback: {result.error}")
-
-            # Tier 3c: X / Twitter fxtwitter & vxtwitter API fallback
-            if platform == Platform.TWITTER and quality != "audio":
-                result = await self._try_twitter_fallback(url, work_dir)
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"TwitterFallback: {result.error}")
-
-            # Tier 3d: Pinterest video or image fallback
-            if platform == Platform.PINTEREST and quality != "audio":
-                result = await self._try_pinterest_fallback(url, work_dir)
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"PinterestFallback: {result.error}")
-
-            # Tier 3d: Generic OpenGraph video fallback (skip major platforms whose og:video is an HTML embed)
-            if quality != "audio" and platform == Platform.GENERIC:
-                result = await self._try_opengraph(url, work_dir)
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"OpenGraph: {result.error}")
-
-            # Tier 4: Last-resort proxy retry (for datacenter IP blocks on YouTube/Instagram)
-            if self.settings.proxy_urls or self.settings.use_free_proxies:
-                result = await self._try_ytdlp_with_proxy(url, quality, work_dir)
-                if result.success:
-                    return result
-                if result.error:
-                    errors.append(f"Proxy: {result.error}")
+            # Automatic second-pass retry for transient API / proxy / network hiccups
+            await asyncio.sleep(0.8)
+            retry_res = await self._retry_platform_fallbacks(url, quality, work_dir, platform, errors)
+            if retry_res.success:
+                return retry_res
 
             shutil.rmtree(work_dir, ignore_errors=True)
             return DownloadResult(
@@ -180,6 +106,144 @@ class UniversalDownloader:
                 work_dir=None,
                 error=" | ".join(errors) if errors else "No downloadable media found.",
             )
+
+    async def _run_pipeline(
+        self,
+        url: str,
+        quality: str,
+        work_dir: Path,
+        platform: Platform,
+        errors: List[str],
+    ) -> DownloadResult:
+        # Tier 1: yt-dlp
+        result = await self._try_ytdlp(url, quality, work_dir)
+        if result.success:
+            return result
+        if result.error:
+            errors.append(f"yt-dlp: {result.error}")
+
+        # Tier 1b: YouTube alternate pipelines (Invidious proxy first for datacenter IPs, then android_vr & pytubefix)
+        if platform == Platform.YOUTUBE:
+            result = await self._try_invidious(url, quality, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"Invidious: {result.error}")
+
+            result = await self._try_ytdlp(
+                url, quality, work_dir, player_clients=["android_vr"]
+            )
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"yt-dlp(android_vr): {result.error}")
+
+            result = await self._try_pytubefix(url, quality, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"pytubefix: {result.error}")
+
+        # Tier 2: Cobalt API
+        result = await self._try_cobalt(url, quality, work_dir)
+        if result.success:
+            return result
+        if result.error:
+            errors.append(f"Cobalt: {result.error}")
+
+        # Tier 3a: TikTok TikWM fallback
+        if platform == Platform.TIKTOK:
+            result = await self._try_tikwm(url, quality, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"TikWM: {result.error}")
+
+        # Tier 3b: Instagram embed / mirror fallback (for datacenter IPs)
+        if platform == Platform.INSTAGRAM and quality != "audio":
+            result = await self._try_instagram_fallback(url, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"InstagramFallback: {result.error}")
+
+        # Tier 3c: X / Twitter fxtwitter & vxtwitter API fallback
+        if platform == Platform.TWITTER and quality != "audio":
+            result = await self._try_twitter_fallback(url, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"TwitterFallback: {result.error}")
+
+        # Tier 3d: Pinterest video or image fallback
+        if platform == Platform.PINTEREST and quality != "audio":
+            result = await self._try_pinterest_fallback(url, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"PinterestFallback: {result.error}")
+
+        # Tier 3e: Generic OpenGraph video fallback (skip major platforms whose og:video is an HTML embed)
+        if quality != "audio" and platform == Platform.GENERIC:
+            result = await self._try_opengraph(url, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"OpenGraph: {result.error}")
+
+        # Tier 4: Last-resort proxy retry (for datacenter IP blocks on YouTube/Instagram)
+        if self.settings.proxy_urls or self.settings.use_free_proxies:
+            result = await self._try_ytdlp_with_proxy(url, quality, work_dir)
+            if result.success:
+                return result
+            if result.error:
+                errors.append(f"Proxy: {result.error}")
+
+        return DownloadResult(success=False, work_dir=work_dir)
+
+    async def _retry_platform_fallbacks(
+        self,
+        url: str,
+        quality: str,
+        work_dir: Path,
+        platform: Platform,
+        errors: List[str],
+    ) -> DownloadResult:
+        """Second-pass automatic retry for transient upstream/proxy failures."""
+        if platform == Platform.YOUTUBE:
+            res = await self._try_invidious(url, quality, work_dir)
+            if res.success:
+                return res
+            if quality == "best":
+                res = await self._try_invidious(url, "360", work_dir)
+                if res.success:
+                    return res
+        elif platform == Platform.TIKTOK:
+            res = await self._try_tikwm(url, quality, work_dir)
+            if res.success:
+                return res
+        elif platform == Platform.INSTAGRAM and quality != "audio":
+            res = await self._try_instagram_fallback(url, work_dir)
+            if res.success:
+                return res
+        elif platform == Platform.TWITTER and quality != "audio":
+            res = await self._try_twitter_fallback(url, work_dir)
+            if res.success:
+                return res
+        elif platform == Platform.PINTEREST and quality != "audio":
+            res = await self._try_pinterest_fallback(url, work_dir)
+            if res.success:
+                return res
+
+        if self.settings.use_free_proxies and not self.settings.proxy_urls:
+            await self.proxy_pool.refresh()
+            res = await self._try_ytdlp_with_proxy(url, quality, work_dir)
+            if res.success:
+                return res
+            if res.error:
+                errors.append(f"RetryProxy: {res.error}")
+
+        return DownloadResult(success=False, work_dir=work_dir)
 
     def _build_ytdlp_format(self, quality: str) -> str:
         max_mb = max(5, self.settings.max_file_size_mb - 1)
@@ -577,49 +641,52 @@ class UniversalDownloader:
                             reverse=True,
                         )
 
-                        chosen_v = None
+                        # Try up to 2 matching video formats (e.g. 720p, then lower res if 720p fails)
+                        video_candidates = []
                         chosen_a = auds[0] if auds else None
                         aud_size = int(chosen_a.get("clen") or 0) if chosen_a else 0
                         for vf in vids:
                             h_val = self._parse_height_from_label(vf.get("qualityLabel"))
                             v_clen = int(vf.get("clen") or 0)
                             if (h_val == 0 or h_val <= max_h) and (v_clen == 0 or v_clen + aud_size <= max_bytes):
-                                chosen_v = vf
-                                break
+                                video_candidates.append(vf)
+                                if len(video_candidates) >= 2:
+                                    break
 
-                        if chosen_v and chosen_a and shutil.which("ffmpeg"):
-                            v_path = work_dir / "inv_v.mp4"
-                            a_path = work_dir / "inv_a.m4a"
-                            v_sz, a_sz = await asyncio.gather(
-                                self._stream_to_file(session, chosen_v["url"], v_path, proxy_url=proxy_url),
-                                self._stream_to_file(session, chosen_a["url"], a_path, proxy_url=proxy_url),
-                            )
-                            if v_sz and a_sz:
-                                merged = work_dir / f"inv_{video_id}.mp4"
-                                proc = subprocess.run(
-                                    [
-                                        "ffmpeg", "-y", "-i", str(v_path), "-i", str(a_path),
-                                        "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", str(merged),
-                                    ],
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    timeout=60,
-                                    check=False,
+                        if chosen_a and shutil.which("ffmpeg"):
+                            for chosen_v in video_candidates:
+                                v_path = work_dir / "inv_v.mp4"
+                                a_path = work_dir / "inv_a.m4a"
+                                v_sz, a_sz = await asyncio.gather(
+                                    self._stream_to_file(session, chosen_v["url"], v_path, proxy_url=proxy_url),
+                                    self._stream_to_file(session, chosen_a["url"], a_path, proxy_url=proxy_url),
                                 )
-                                if proc.returncode == 0 and merged.exists() and merged.stat().st_size <= max_bytes:
-                                    w, h, d = self._probe_video_metadata(merged, None, None, length_sec)
-                                    return DownloadResult(
-                                        success=True,
-                                        file_path=merged,
-                                        work_dir=work_dir,
-                                        media_type="video",
-                                        title=title,
-                                        engine="invidious",
-                                        file_size=merged.stat().st_size,
-                                        duration=d,
-                                        width=w,
-                                        height=h,
+                                if v_sz and a_sz:
+                                    merged = work_dir / f"inv_{video_id}.mp4"
+                                    proc = subprocess.run(
+                                        [
+                                            "ffmpeg", "-y", "-i", str(v_path), "-i", str(a_path),
+                                            "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart", str(merged),
+                                        ],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        timeout=60,
+                                        check=False,
                                     )
+                                    if proc.returncode == 0 and merged.exists() and merged.stat().st_size <= max_bytes:
+                                        w, h, d = self._probe_video_metadata(merged, None, None, length_sec)
+                                        return DownloadResult(
+                                            success=True,
+                                            file_path=merged,
+                                            work_dir=work_dir,
+                                            media_type="video",
+                                            title=title,
+                                            engine="invidious",
+                                            file_size=merged.stat().st_size,
+                                            duration=d,
+                                            width=w,
+                                            height=h,
+                                        )
 
                         prog = [f for f in info.get("formatStreams", []) if f.get("url")]
                         if prog:
@@ -639,6 +706,25 @@ class UniversalDownloader:
                                     width=w,
                                     height=h,
                                 )
+
+                        # Direct progressive itag=18 fallback on Invidious
+                        latest_url = f"{base}/latest_version?id={video_id}&itag=18&local=true"
+                        target = work_dir / f"inv_{video_id}_18.mp4"
+                        size = await self._stream_to_file(session, latest_url, target, proxy_url=proxy_url)
+                        if size is not None:
+                            w, h, d = self._probe_video_metadata(target, None, None, length_sec)
+                            return DownloadResult(
+                                success=True,
+                                file_path=target,
+                                work_dir=work_dir,
+                                media_type="video",
+                                title=title,
+                                engine="invidious",
+                                file_size=size,
+                                duration=d,
+                                width=w,
+                                height=h,
+                            )
                 except Exception as exc:
                     logger.debug("Invidious instance %s failed: %s", base, exc)
 

@@ -364,3 +364,26 @@ async def test_youtube_pytubefix_and_invidious_fallbacks(settings: Settings) -> 
                 assert tw_res.file_size == len(b"INVIDIOUS_MP4")
             finally:
                 tw_res.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_automatic_second_pass_retry_succeeds(settings: Settings) -> None:
+    dl = UniversalDownloader(settings)
+    calls = {"invidious": 0}
+
+    async def flaky_invidious(url, quality, work_dir):
+        calls["invidious"] += 1
+        if calls["invidious"] == 1:
+            return DownloadResult(success=False, error="transient timeout", work_dir=work_dir)
+        return DownloadResult(success=True, engine="invidious", work_dir=work_dir)
+
+    with (
+        patch.object(dl, "_try_ytdlp", return_value=DownloadResult(success=False, error="bot check")),
+        patch.object(dl, "_try_invidious", side_effect=flaky_invidious),
+        patch.object(dl, "_try_pytubefix", return_value=DownloadResult(success=False, error="sabr")),
+        patch.object(dl, "_try_cobalt", return_value=DownloadResult(success=False, error="no")),
+    ):
+        res = await dl.download("https://www.youtube.com/watch?v=TQEKzDUAE5s", quality="best")
+        assert res.success is True
+        assert res.engine == "invidious"
+        assert calls["invidious"] == 2
