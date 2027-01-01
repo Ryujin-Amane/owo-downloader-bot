@@ -137,3 +137,51 @@ async def test_bot_handlers_and_cache_hit(tmp_path: Path) -> None:
     assert mock_downloader.download.await_count == 1
     assert user_msg2.reply_video.call_args.kwargs["video"] == "TG_FILE_ID_999"
     assert bot.stats.downloads_completed == 2
+
+
+@pytest.mark.asyncio
+async def test_group_chat_filtering(tmp_path: Path) -> None:
+    settings = Settings(
+        bot_token="123:ABC",
+        bot_name="OWO Downloader Bot",
+        download_dir=tmp_path / "downloads",
+        cache_db_path=tmp_path / "cache.db",
+    )
+    mock_downloader = MagicMock()
+    mock_downloader.download = AsyncMock(
+        return_value=DownloadResult(success=False, error="not a video")
+    )
+    bot = OwoBot(settings=settings, downloader=mock_downloader)
+
+    # Normal message without URL -> ignored completely
+    plain_msg = MagicMock()
+    plain_msg.text = "hey everyone how's it going?"
+    plain_msg.reply_text = AsyncMock()
+    await bot.handle_text_message(
+        SimpleNamespace(message=plain_msg, effective_user=SimpleNamespace(is_bot=False)),
+        SimpleNamespace(),
+    )
+    assert mock_downloader.download.await_count == 0
+    assert plain_msg.reply_text.await_count == 0
+
+    # Generic non-video URL in a group -> stays silent on failure instead of spamming chat
+    grp_msg = MagicMock()
+    grp_msg.text = "check https://google.com"
+    grp_msg.chat = MagicMock(type="supergroup")
+    grp_msg.reply_text = AsyncMock()
+    await bot.handle_text_message(
+        SimpleNamespace(message=grp_msg, effective_user=SimpleNamespace(is_bot=False)),
+        SimpleNamespace(),
+    )
+    assert mock_downloader.download.await_count == 1
+    assert grp_msg.reply_text.await_count == 0
+
+    # Message from another bot -> ignored
+    bot_msg = MagicMock()
+    bot_msg.text = "https://youtu.be/abc123"
+    bot_msg.reply_text = AsyncMock()
+    await bot.handle_text_message(
+        SimpleNamespace(message=bot_msg, effective_user=SimpleNamespace(is_bot=True)),
+        SimpleNamespace(),
+    )
+    assert mock_downloader.download.await_count == 1

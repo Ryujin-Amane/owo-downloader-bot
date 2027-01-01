@@ -23,7 +23,7 @@ from .cache import FileIdCache
 from .config import Settings
 from .downloader import UniversalDownloader
 from .keepalive import KeepAliveStats
-from .utils import detect_platform, extract_first_url, format_bytes
+from .utils import Platform, detect_platform, extract_first_url, format_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +123,7 @@ class OwoBot:
         if not url:
             await update.message.reply_text("Usage: `/audio <url>`", parse_mode="Markdown")
             return
-        await self._process_download(update, url, quality="audio")
+        await self._process_download(update, url, quality="audio", explicit_command=True)
 
     async def cmd_quality(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
@@ -183,12 +183,17 @@ class OwoBot:
             return
 
         await query.edit_message_text(f"⏳ Starting `{quality}` download...", parse_mode="Markdown")
-        await self._process_download(update, url, quality=quality, target_message=query.message)
+        await self._process_download(
+            update, url, quality=quality, target_message=query.message, explicit_command=True
+        )
 
     async def handle_text_message(
         self, update: Update, _context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         if not update.message or not update.message.text:
+            return
+        sender = getattr(update, "effective_user", None) or getattr(update.message, "from_user", None)
+        if sender is not None and getattr(sender, "is_bot", False) is True:
             return
         url = extract_first_url(update.message.text)
         if not url:
@@ -201,12 +206,18 @@ class OwoBot:
         url: str,
         quality: str = "best",
         target_message=None,
+        explicit_command: bool = False,
     ) -> None:
         message = target_message or update.message
         if not message:
             return
 
-        platform = detect_platform(url).value
+        detected = detect_platform(url)
+        platform = detected.value
+        chat_type = getattr(getattr(message, "chat", None), "type", "private")
+        is_group = chat_type in {"group", "supergroup"}
+        silent_group_generic = is_group and not explicit_command and detected == Platform.GENERIC
+
         cached = self.cache.get(url, quality)
         if cached:
             try:
@@ -227,22 +238,27 @@ class OwoBot:
             except Exception as exc:
                 logger.debug("Cached file_id send failed, re-downloading: %s", exc)
 
-        status_msg = await message.reply_text(
-            f"⏳ Downloading from <b>{html.escape(platform)}</b>...",
-            parse_mode="HTML",
-        )
+        status_msg = None
+        if not silent_group_generic:
+            status_msg = await message.reply_text(
+                f"⏳ Downloading from <b>{html.escape(platform)}</b>...",
+                parse_mode="HTML",
+            )
 
         result = None
         try:
-            await message.chat.send_action(
-                ChatAction.UPLOAD_VOICE if quality == "audio" else ChatAction.UPLOAD_VIDEO
-            )
+            if not silent_group_generic:
+                await message.chat.send_action(
+                    ChatAction.UPLOAD_VOICE if quality == "audio" else ChatAction.UPLOAD_VIDEO
+                )
             result = await self.downloader.download(url, quality=quality)
 
             if not result.success or not result.file_path:
                 self.stats.downloads_failed += 1
                 self.stats.last_error = f"[{platform}] {result.error or 'unknown'}"
                 logger.warning("Download failed for %s: %s", url, result.error)
+                if silent_group_generic or status_msg is None:
+                    return
                 if result.error and "not found or expired" in result.error.lower():
                     msg_text = f"❌ This {platform} link appears to be broken, deleted, or expired."
                 else:
@@ -256,7 +272,8 @@ class OwoBot:
             size_label = format_bytes(result.file_size)
             caption = f"✅ <b>{html.escape(result.title)}</b>"
 
-            await status_msg.edit_text(f"⬆️ Sending ({size_label})...")
+            if status_msg is not None:
+                await status_msg.edit_text(f"⬆️ Sending ({size_label})...")
 
             if result.media_type == "photos" and result.extra_files:
                 media_group = []
@@ -315,15 +332,17 @@ class OwoBot:
                             self.cache.set(url, quality, sent.video.file_id, "video", result.title, result.engine)
 
             self.stats.downloads_completed += 1
-            await status_msg.delete()
+            if status_msg is not None:
+                await status_msg.delete()
 
         except Exception as exc:
             self.stats.downloads_failed += 1
             logger.exception("Error processing %s", url)
-            try:
-                await status_msg.edit_text("⚠️ Something went wrong. Please try again.")
-            except Exception:
-                pass
+            if status_msg is not None:
+                try:
+                    await status_msg.edit_text("⚠️ Something went wrong. Please try again.")
+                except Exception:
+                    pass
         finally:
             if result is not None:
                 result.cleanup()
