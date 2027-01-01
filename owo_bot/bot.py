@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import uuid
 from typing import Dict, Optional
@@ -198,15 +199,15 @@ class OwoBot:
         cached = self.cache.get(url, quality)
         if cached:
             try:
-                caption = f"✅ *{cached.title}*"
+                caption = f"✅ <b>{html.escape(cached.title)}</b>"
                 if cached.media_type == "audio":
-                    await message.reply_audio(audio=cached.file_id, caption=caption, parse_mode="Markdown")
+                    await message.reply_audio(audio=cached.file_id, caption=caption, parse_mode="HTML")
                 else:
                     await message.reply_video(
                         video=cached.file_id,
                         caption=caption,
                         supports_streaming=True,
-                        parse_mode="Markdown",
+                        parse_mode="HTML",
                     )
                 self.stats.downloads_completed += 1
                 return
@@ -214,8 +215,8 @@ class OwoBot:
                 logger.debug("Cached file_id send failed, re-downloading: %s", exc)
 
         status_msg = await message.reply_text(
-            f"⏳ Downloading from *{platform}*...",
-            parse_mode="Markdown",
+            f"⏳ Downloading from <b>{html.escape(platform)}</b>...",
+            parse_mode="HTML",
         )
 
         result = None
@@ -230,13 +231,12 @@ class OwoBot:
                 logger.warning("Download failed for %s: %s", url, result.error)
                 await status_msg.edit_text(
                     f"❌ Couldn't download this {platform} link.\n"
-                    "Please make sure it's public and try again, or use `/quality <url>` for a smaller resolution.",
-                    parse_mode="Markdown",
+                    "Please make sure it's public and try again, or use /quality <url> for a smaller resolution."
                 )
                 return
 
             size_label = format_bytes(result.file_size)
-            caption = f"✅ *{result.title}*"
+            caption = f"✅ <b>{html.escape(result.title)}</b>"
 
             await status_msg.edit_text(f"⬆️ Sending ({size_label})...")
 
@@ -246,17 +246,25 @@ class OwoBot:
                         audio=media_fp,
                         title=result.title,
                         caption=caption,
-                        parse_mode="Markdown",
+                        parse_mode="HTML",
                     )
                     if sent.audio:
                         self.cache.set(url, quality, sent.audio.file_id, "audio", result.title, result.engine)
                 else:
-                    sent = await message.reply_video(
-                        video=media_fp,
-                        caption=caption,
-                        supports_streaming=True,
-                        parse_mode="Markdown",
-                    )
+                    video_kwargs: Dict[str, object] = {
+                        "video": media_fp,
+                        "caption": caption,
+                        "supports_streaming": True,
+                        "parse_mode": "HTML",
+                    }
+                    if result.width:
+                        video_kwargs["width"] = result.width
+                    if result.height:
+                        video_kwargs["height"] = result.height
+                    if result.duration:
+                        video_kwargs["duration"] = result.duration
+
+                    sent = await message.reply_video(**video_kwargs)
                     if sent.video:
                         self.cache.set(url, quality, sent.video.file_id, "video", result.title, result.engine)
 

@@ -31,6 +31,14 @@ def test_build_ytdlp_format(settings: Settings) -> None:
     assert "filesize<" in dl._build_ytdlp_format("best")
 
 
+def test_extract_instagram_video_url() -> None:
+    html_sample = '{"video_url":"https:\\/\\/scontent.cdninstagram.com\\/v\\/clip.mp4?a=1\\u0026b=2"}'
+    assert (
+        UniversalDownloader._extract_instagram_video_url(html_sample)
+        == "https://scontent.cdninstagram.com/v/clip.mp4?a=1&b=2"
+    )
+
+
 @pytest.mark.asyncio
 async def test_fallback_to_cobalt_when_ytdlp_fails(settings: Settings) -> None:
     app = web.Application()

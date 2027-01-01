@@ -45,6 +45,8 @@ class DownloadResult:
     engine: str = "yt-dlp"
     file_size: int = 0
     duration: Optional[int] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
     direct_url: Optional[str] = None
     error: Optional[str] = None
 
@@ -103,7 +105,15 @@ class UniversalDownloader:
                 if result.error:
                     errors.append(f"TikWM: {result.error}")
 
-            # Tier 3b: Generic OpenGraph video fallback (skip major platforms whose og:video is an HTML embed)
+            # Tier 3b: Instagram embed / mirror fallback (for datacenter IPs)
+            if platform == Platform.INSTAGRAM and quality != "audio":
+                result = await self._try_instagram_fallback(url, work_dir)
+                if result.success:
+                    return result
+                if result.error:
+                    errors.append(f"InstagramFallback: {result.error}")
+
+            # Tier 3c: Generic OpenGraph video fallback (skip major platforms whose og:video is an HTML embed)
             if quality != "audio" and platform == Platform.GENERIC:
                 result = await self._try_opengraph(url, work_dir)
                 if result.success:
@@ -188,6 +198,8 @@ class UniversalDownloader:
 
                 title = sanitize_filename(info.get("title") or "Media")
                 duration = info.get("duration")
+                width = info.get("width")
+                height = info.get("height")
                 file_path = self._find_downloaded_file(work_dir, ydl.prepare_filename(info), is_audio)
 
                 if not file_path or not file_path.exists():
@@ -203,6 +215,7 @@ class UniversalDownloader:
                     if compressed and compressed.stat().st_size <= self.settings.max_file_size_bytes:
                         file_path = compressed
                         file_size = file_path.stat().st_size
+                        width, height, duration = self._probe_video_metadata(file_path, width, height, duration)
                     else:
                         return DownloadResult(
                             success=False,
@@ -212,6 +225,9 @@ class UniversalDownloader:
                                 f"{self.settings.max_file_size_mb} MB limit. Try /quality 480 or 360."
                             ),
                         )
+
+                if not is_audio and (not width or not height):
+                    width, height, duration = self._probe_video_metadata(file_path, width, height, duration)
 
                 if file_size > self.settings.max_file_size_bytes:
                     return DownloadResult(
@@ -229,6 +245,8 @@ class UniversalDownloader:
                     engine="yt-dlp",
                     file_size=file_size,
                     duration=int(duration) if duration else None,
+                    width=int(width) if width else None,
+                    height=int(height) if height else None,
                 )
         except Exception as exc:
             logger.debug("yt-dlp failed for %s: %s", url, exc)
@@ -253,6 +271,57 @@ class UniversalDownloader:
         if files:
             return max(files, key=lambda p: p.stat().st_size)
         return None
+
+    @staticmethod
+    def _probe_video_metadata(
+        file_path: Path,
+        width: Optional[Any],
+        height: Optional[Any],
+        duration: Optional[Any],
+    ) -> tuple[Optional[int], Optional[int], Optional[int]]:
+        """Read width, height, and duration from a video file using ffprobe if available."""
+        if not shutil.which("ffprobe"):
+            return (
+                int(width) if width else None,
+                int(height) if height else None,
+                int(duration) if duration else None,
+            )
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height:format=duration",
+            "-of",
+            "default=noprint_wrappers=1",
+            str(file_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+            if proc.returncode == 0:
+                parsed: Dict[str, str] = {}
+                for line in proc.stdout.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        parsed[k.strip()] = v.strip()
+                if parsed.get("width", "").isdigit():
+                    width = int(parsed["width"])
+                if parsed.get("height", "").isdigit():
+                    height = int(parsed["height"])
+                if parsed.get("duration") and parsed["duration"] != "N/A":
+                    try:
+                        duration = int(float(parsed["duration"]))
+                    except ValueError:
+                        pass
+        except Exception as exc:
+            logger.debug("ffprobe failed: %s", exc)
+        return (
+            int(width) if width else None,
+            int(height) if height else None,
+            int(duration) if duration else None,
+        )
 
     def _compress_video_if_possible(self, input_path: Path, work_dir: Path) -> Optional[Path]:
         """Compress video using ffmpeg to fit under Telegram's 50MB limit."""
@@ -404,6 +473,89 @@ class UniversalDownloader:
                     )
         except Exception as exc:
             return DownloadResult(success=False, work_dir=work_dir, error=str(exc))
+
+    async def _try_instagram_fallback(self, url: str, work_dir: Path) -> DownloadResult:
+        """Fallback for Instagram Reels/Posts on datacenter IPs via embed & mirror endpoints."""
+        match = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
+        if not match:
+            return DownloadResult(success=False, work_dir=work_dir, error="Unrecognized Instagram URL")
+        shortcode = match.group(1)
+
+        candidates = [
+            f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
+            f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
+            f"https://d.ddinstagram.com/reel/{shortcode}/",
+            f"https://d.kkinstagram.com/reel/{shortcode}/",
+        ]
+        timeout = aiohttp.ClientTimeout(total=20)
+        headers = {"User-Agent": DEFAULT_USER_AGENT}
+
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for candidate in candidates:
+                try:
+                    async with session.get(candidate, allow_redirects=True) as resp:
+                        if resp.status != 200:
+                            continue
+                        content_type = resp.headers.get("Content-Type", "").lower()
+                        if content_type.startswith("video/"):
+                            target_path = work_dir / f"ig_{shortcode}.mp4"
+                            size = await self._stream_response_to_file(resp, target_path)
+                            if size is not None:
+                                w, h, d = self._probe_video_metadata(target_path, None, None, None)
+                                return DownloadResult(
+                                    success=True,
+                                    file_path=target_path,
+                                    work_dir=work_dir,
+                                    media_type="video",
+                                    title="Instagram Video",
+                                    engine="instagram-embed",
+                                    file_size=size,
+                                    duration=d,
+                                    width=w,
+                                    height=h,
+                                )
+                            continue
+
+                        page_html = await resp.text(errors="ignore")
+                        video_url = self._extract_instagram_video_url(page_html)
+                        if not video_url:
+                            continue
+                        target_path = work_dir / f"ig_{shortcode}.mp4"
+                        size = await self._stream_to_file(session, video_url, target_path)
+                        if size is not None:
+                            w, h, d = self._probe_video_metadata(target_path, None, None, None)
+                            return DownloadResult(
+                                success=True,
+                                file_path=target_path,
+                                work_dir=work_dir,
+                                media_type="video",
+                                title="Instagram Video",
+                                engine="instagram-embed",
+                                file_size=size,
+                                duration=d,
+                                width=w,
+                                height=h,
+                            )
+                except Exception as exc:
+                    logger.debug("Instagram fallback %s failed: %s", candidate, exc)
+
+        return DownloadResult(success=False, work_dir=work_dir, error="Instagram fallbacks unavailable")
+
+    @staticmethod
+    def _extract_instagram_video_url(page_html: str) -> Optional[str]:
+        patterns = [
+            r'"video_url"\s*:\s*"([^"]+)"',
+            r'<meta[^>]+(?:property|name)=["\']og:video:secure_url["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+(?:property|name)=["\']og:video["\'][^>]+content=["\']([^"\']+)["\']',
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, page_html, re.IGNORECASE)
+            if match:
+                raw = match.group(1).replace("\\u0026", "&").replace("\\/", "/")
+                raw = html.unescape(raw).strip()
+                if raw.startswith("http"):
+                    return raw
+        return None
 
     async def _try_opengraph(self, url: str, work_dir: Path) -> DownloadResult:
         """Fallback for generic web pages exposing og:video or direct video tags."""

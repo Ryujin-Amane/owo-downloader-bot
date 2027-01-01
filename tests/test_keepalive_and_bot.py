@@ -74,9 +74,12 @@ async def test_bot_handlers_and_cache_hit(tmp_path: Path) -> None:
             file_path=video_file,
             work_dir=work_dir,
             media_type="video",
-            title="Sample Video",
+            title="Sample_Video *with* <special>",
             engine="yt-dlp",
             file_size=len(b"SAMPLE_VIDEO_DATA"),
+            width=720,
+            height=1280,
+            duration=12,
         )
     )
 
@@ -118,6 +121,10 @@ async def test_bot_handlers_and_cache_hit(tmp_path: Path) -> None:
 
     await bot.handle_text_message(SimpleNamespace(message=user_msg), SimpleNamespace())
     assert mock_downloader.download.await_count == 1
+    assert user_msg.reply_video.call_args.kwargs["width"] == 720
+    assert user_msg.reply_video.call_args.kwargs["height"] == 1280
+    assert user_msg.reply_video.call_args.kwargs["duration"] == 12
+    assert "&lt;special&gt;" in user_msg.reply_video.call_args.kwargs["caption"]
     assert bot.stats.downloads_completed == 1
     assert not work_dir.exists()  # Cleaned up!
 
