@@ -25,7 +25,7 @@ class Platform(str, Enum):
 
 
 _PLATFORM_DOMAINS = {
-    Platform.YOUTUBE: ("youtube.com", "youtu.be", "music.youtube.com"),
+    Platform.YOUTUBE: ("youtube.com", "youtu.be", "music.youtube.com", "youtube-nocookie.com"),
     Platform.TIKTOK: ("tiktok.com", "vm.tiktok.com", "vt.tiktok.com"),
     Platform.INSTAGRAM: ("instagram.com", "instagr.am", "ddinstagram.com"),
     Platform.FACEBOOK: ("facebook.com", "fb.watch", "fb.com", "m.facebook.com"),
@@ -35,9 +35,29 @@ _PLATFORM_DOMAINS = {
 }
 
 
+def extract_url_from_message(message: object) -> Optional[str]:
+    """Extract the first URL from message text, caption, or embedded text_link entities."""
+    if message is None:
+        return None
+    for text_attr, ent_attr in (("text", "entities"), ("caption", "caption_entities")):
+        text = getattr(message, text_attr, None)
+        entities = getattr(message, ent_attr, None)
+        if isinstance(entities, (list, tuple)):
+            for ent in entities:
+                ent_url = getattr(ent, "url", None)
+                if isinstance(ent_url, str):
+                    parsed = urlparse(ent_url)
+                    if parsed.scheme in {"http", "https"} and parsed.netloc:
+                        return ent_url
+        url = extract_first_url(text)
+        if url:
+            return url
+    return None
+
+
 def extract_first_url(text: Optional[str]) -> Optional[str]:
     """Extract the first valid HTTP/HTTPS URL from a message string."""
-    if not text:
+    if not text or not isinstance(text, str):
         return None
     match = URL_REGEX.search(text.strip())
     if not match:

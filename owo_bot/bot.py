@@ -9,6 +9,7 @@ from typing import Dict, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -23,7 +24,7 @@ from .cache import FileIdCache
 from .config import Settings
 from .downloader import UniversalDownloader
 from .keepalive import KeepAliveStats
-from .utils import Platform, detect_platform, extract_first_url, format_bytes
+from .utils import Platform, detect_platform, extract_first_url, extract_url_from_message, format_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ WELCOME_TEXT = (
     "▸ X / Twitter, Pinterest, Reddit &amp; 1000+ sites\n\n"
     "<b>Commands</b>\n"
     "▸ Paste any URL — instant download\n"
+    "▸ <code>/dl &lt;url&gt;</code> — download in groups (even with Privacy Mode on)\n"
     "▸ <code>/quality &lt;url&gt;</code> — pick resolution or MP3\n"
     "▸ <code>/audio &lt;url&gt;</code> — extract MP3 audio\n"
     "▸ <code>/help</code> — usage guide"
@@ -53,8 +55,9 @@ HELP_TEXT = (
     "📖 <b>{bot_name} — Guide</b>\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
     "1️⃣ <b>Instant Download:</b> Paste any link directly.\n"
-    "2️⃣ <b>Pick Resolution:</b> <code>/quality &lt;url&gt;</code>\n"
-    "3️⃣ <b>Audio Only:</b> <code>/audio &lt;url&gt;</code>\n\n"
+    "2️⃣ <b>Group Chat Tip:</b> Make the bot Admin (or turn off Group Privacy in @BotFather) to auto-download pasted links, or use <code>/dl &lt;url&gt;</code> / reply to any link with <code>/dl</code>.\n"
+    "3️⃣ <b>Pick Resolution:</b> <code>/quality &lt;url&gt;</code>\n"
+    "4️⃣ <b>Audio Only:</b> <code>/audio &lt;url&gt;</code>\n\n"
     "<i>Note: Telegram limits bot uploads to 50 MB — larger videos are auto-fitted or can be downloaded at 480p/360p via /quality.</i>"
 )
 
@@ -91,15 +94,45 @@ class OwoBot:
         )
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_help))
+        app.add_handler(CommandHandler(["dl", "download", "yt"], self.cmd_download))
         app.add_handler(CommandHandler("audio", self.cmd_audio))
         app.add_handler(CommandHandler("quality", self.cmd_quality))
         app.add_handler(CallbackQueryHandler(self.handle_quality_callback, pattern=r"^dl\|"))
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_text_message))
+        app.add_handler(
+            MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, self.handle_text_message)
+        )
         return app
 
-    async def cmd_start(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+    def _store_pending_url(self, url: str) -> str:
+        token = uuid.uuid4().hex[:10]
+        self._pending_urls[token] = url
+        if len(self._pending_urls) > 500:
+            oldest_key = next(iter(self._pending_urls))
+            self._pending_urls.pop(oldest_key, None)
+        return token
+
+    @staticmethod
+    def _extract_command_or_reply_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Optional[str]:
+        raw_text = " ".join(context.args) if getattr(context, "args", None) else ""
+        url = extract_first_url(raw_text)
+        if url:
+            return url
+        msg = getattr(update, "message", None)
+        reply = getattr(msg, "reply_to_message", None) if msg else None
+        return extract_url_from_message(reply)
+
+    async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
+        args = getattr(context, "args", None) or []
+        if args and str(args[0]).startswith("dl_"):
+            token = str(args[0])[3:]
+            url = self._pending_urls.pop(token, None)
+            if url:
+                await self._process_download(
+                    update, url, quality="best", explicit_command=True, context=context
+                )
+                return
         await update.message.reply_text(
             WELCOME_TEXT.format(bot_name=html.escape(self.settings.bot_name)),
             reply_markup=DEVELOPER_KEYBOARD,
@@ -115,31 +148,40 @@ class OwoBot:
             parse_mode="HTML",
         )
 
+    async def cmd_download(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message:
+            return
+        url = self._extract_command_or_reply_url(update, context)
+        if not url:
+            await update.message.reply_text(
+                "Usage: `/dl <url>` (or reply to a link with `/dl`)",
+                parse_mode="Markdown",
+            )
+            return
+        await self._process_download(
+            update, url, quality="best", explicit_command=True, context=context
+        )
+
     async def cmd_audio(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
-        raw_text = " ".join(context.args) if context.args else ""
-        url = extract_first_url(raw_text)
+        url = self._extract_command_or_reply_url(update, context)
         if not url:
             await update.message.reply_text("Usage: `/audio <url>`", parse_mode="Markdown")
             return
-        await self._process_download(update, url, quality="audio", explicit_command=True)
+        await self._process_download(
+            update, url, quality="audio", explicit_command=True, context=context
+        )
 
     async def cmd_quality(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
             return
-        raw_text = " ".join(context.args) if context.args else ""
-        url = extract_first_url(raw_text)
+        url = self._extract_command_or_reply_url(update, context)
         if not url:
             await update.message.reply_text("Usage: `/quality <url>`", parse_mode="Markdown")
             return
 
-        token = uuid.uuid4().hex[:10]
-        self._pending_urls[token] = url
-        # Keep pending map bounded
-        if len(self._pending_urls) > 500:
-            oldest_key = next(iter(self._pending_urls))
-            self._pending_urls.pop(oldest_key, None)
+        token = self._store_pending_url(url)
 
         keyboard = InlineKeyboardMarkup(
             [
@@ -164,7 +206,7 @@ class OwoBot:
         )
 
     async def handle_quality_callback(
-        self, update: Update, _context: ContextTypes.DEFAULT_TYPE
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         query = update.callback_query
         if not query or not query.data:
@@ -184,21 +226,36 @@ class OwoBot:
 
         await query.edit_message_text(f"⏳ Starting `{quality}` download...", parse_mode="Markdown")
         await self._process_download(
-            update, url, quality=quality, target_message=query.message, explicit_command=True
+            update,
+            url,
+            quality=quality,
+            target_message=query.message,
+            explicit_command=True,
+            context=context,
         )
 
     async def handle_text_message(
-        self, update: Update, _context: ContextTypes.DEFAULT_TYPE
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        if not update.message or not update.message.text:
+        msg = getattr(update, "message", None)
+        if not msg:
             return
-        sender = getattr(update, "effective_user", None) or getattr(update.message, "from_user", None)
+        sender = getattr(update, "effective_user", None) or getattr(msg, "from_user", None)
         if sender is not None and getattr(sender, "is_bot", False) is True:
             return
-        url = extract_first_url(update.message.text)
+        url = extract_url_from_message(msg)
+        explicit = False
+        if not url:
+            # If user @mentioned the bot in a reply to a link message, extract from replied message
+            reply = getattr(msg, "reply_to_message", None)
+            bot_username = getattr(getattr(context, "bot", None), "username", None)
+            raw_text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").lower()
+            if reply and bot_username and f"@{bot_username.lower()}" in raw_text:
+                url = extract_url_from_message(reply)
+                explicit = True
         if not url:
             return
-        await self._process_download(update, url, quality="best")
+        await self._process_download(update, url, quality="best", explicit_command=explicit, context=context)
 
     async def _process_download(
         self,
@@ -207,6 +264,7 @@ class OwoBot:
         quality: str = "best",
         target_message=None,
         explicit_command: bool = False,
+        context: Optional[ContextTypes.DEFAULT_TYPE] = None,
     ) -> None:
         message = target_message or update.message
         if not message:
@@ -235,6 +293,14 @@ class OwoBot:
                     )
                 self.stats.downloads_completed += 1
                 return
+            except TelegramError as exc:
+                # If group restricts media uploads, deliver to user's DM or show one-tap DM button
+                if is_group and await self._deliver_via_dm_fallback(
+                    update, context, message, url, cached.file_id, cached.media_type, cached.title
+                ):
+                    self.stats.downloads_completed += 1
+                    return
+                logger.debug("Cached file_id send failed, re-downloading: %s", exc)
             except Exception as exc:
                 logger.debug("Cached file_id send failed, re-downloading: %s", exc)
 
@@ -248,9 +314,12 @@ class OwoBot:
         result = None
         try:
             if not silent_group_generic:
-                await message.chat.send_action(
-                    ChatAction.UPLOAD_VOICE if quality == "audio" else ChatAction.UPLOAD_VIDEO
-                )
+                try:
+                    await message.chat.send_action(
+                        ChatAction.UPLOAD_VOICE if quality == "audio" else ChatAction.UPLOAD_VIDEO
+                    )
+                except Exception:
+                    pass
             result = await self.downloader.download(url, quality=quality)
 
             if not result.success or not result.file_path:
@@ -273,67 +342,81 @@ class OwoBot:
             caption = f"✅ <b>{html.escape(result.title)}</b>"
 
             if status_msg is not None:
-                await status_msg.edit_text(f"⬆️ Sending ({size_label})...")
-
-            if result.media_type == "photos" and result.extra_files:
-                media_group = []
-                opened_files = []
                 try:
-                    for idx, img_path in enumerate(result.extra_files[:10]):
-                        fp = open(img_path, "rb")
-                        opened_files.append(fp)
-                        media_group.append(
-                            InputMediaPhoto(
-                                media=fp,
-                                caption=caption if idx == 0 else None,
-                                parse_mode="HTML" if idx == 0 else None,
+                    await status_msg.edit_text(f"⬆️ Sending ({size_label})...")
+                except Exception:
+                    pass
+
+            try:
+                if result.media_type == "photos" and result.extra_files:
+                    media_group = []
+                    opened_files = []
+                    try:
+                        for idx, img_path in enumerate(result.extra_files[:10]):
+                            fp = open(img_path, "rb")
+                            opened_files.append(fp)
+                            media_group.append(
+                                InputMediaPhoto(
+                                    media=fp,
+                                    caption=caption if idx == 0 else None,
+                                    parse_mode="HTML" if idx == 0 else None,
+                                )
                             )
-                        )
-                    await message.reply_media_group(media=media_group)
-                finally:
-                    for fp in opened_files:
-                        fp.close()
-            elif result.media_type == "photo":
-                with open(result.file_path, "rb") as media_fp:
-                    sent = await message.reply_photo(
-                        photo=media_fp,
-                        caption=caption,
-                        parse_mode="HTML",
-                    )
-                    if sent.photo:
-                        self.cache.set(url, quality, sent.photo[-1].file_id, "photo", result.title, result.engine)
-            else:
-                with open(result.file_path, "rb") as media_fp:
-                    if result.media_type == "audio":
-                        sent = await message.reply_audio(
-                            audio=media_fp,
-                            title=result.title,
+                        await message.reply_media_group(media=media_group)
+                    finally:
+                        for fp in opened_files:
+                            fp.close()
+                elif result.media_type == "photo":
+                    with open(result.file_path, "rb") as media_fp:
+                        sent = await message.reply_photo(
+                            photo=media_fp,
                             caption=caption,
                             parse_mode="HTML",
                         )
-                        if sent.audio:
-                            self.cache.set(url, quality, sent.audio.file_id, "audio", result.title, result.engine)
-                    else:
-                        video_kwargs: Dict[str, object] = {
-                            "video": media_fp,
-                            "caption": caption,
-                            "supports_streaming": True,
-                            "parse_mode": "HTML",
-                        }
-                        if result.width:
-                            video_kwargs["width"] = result.width
-                        if result.height:
-                            video_kwargs["height"] = result.height
-                        if result.duration:
-                            video_kwargs["duration"] = result.duration
+                        if sent.photo:
+                            self.cache.set(url, quality, sent.photo[-1].file_id, "photo", result.title, result.engine)
+                else:
+                    with open(result.file_path, "rb") as media_fp:
+                        if result.media_type == "audio":
+                            sent = await message.reply_audio(
+                                audio=media_fp,
+                                title=result.title,
+                                caption=caption,
+                                parse_mode="HTML",
+                            )
+                            if sent.audio:
+                                self.cache.set(url, quality, sent.audio.file_id, "audio", result.title, result.engine)
+                        else:
+                            video_kwargs: Dict[str, object] = {
+                                "video": media_fp,
+                                "caption": caption,
+                                "supports_streaming": True,
+                                "parse_mode": "HTML",
+                            }
+                            if result.width:
+                                video_kwargs["width"] = result.width
+                            if result.height:
+                                video_kwargs["height"] = result.height
+                            if result.duration:
+                                video_kwargs["duration"] = result.duration
 
-                        sent = await message.reply_video(**video_kwargs)
-                        if sent.video:
-                            self.cache.set(url, quality, sent.video.file_id, "video", result.title, result.engine)
+                            sent = await message.reply_video(**video_kwargs)
+                            if sent.video:
+                                self.cache.set(url, quality, sent.video.file_id, "video", result.title, result.engine)
+            except TelegramError as send_err:
+                if is_group and await self._deliver_file_via_dm_fallback(
+                    update, context, message, url, result, caption, status_msg
+                ):
+                    self.stats.downloads_completed += 1
+                    return
+                raise send_err
 
             self.stats.downloads_completed += 1
             if status_msg is not None:
-                await status_msg.delete()
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
 
         except Exception as exc:
             self.stats.downloads_failed += 1
@@ -346,3 +429,99 @@ class OwoBot:
         finally:
             if result is not None:
                 result.cleanup()
+
+    async def _deliver_via_dm_fallback(
+        self,
+        update: Update,
+        context: Optional[ContextTypes.DEFAULT_TYPE],
+        group_message,
+        url: str,
+        file_id: str,
+        media_type: str,
+        title: str,
+    ) -> bool:
+        """If a group forbids bot media, send cached file_id to user's DM or share a deep-link."""
+        user = getattr(update, "effective_user", None)
+        bot = getattr(context, "bot", None) if context else None
+        if not bot or not user:
+            return False
+        caption = f"✅ <b>{html.escape(title)}</b>"
+        try:
+            if media_type == "audio":
+                await bot.send_audio(chat_id=user.id, audio=file_id, caption=caption, parse_mode="HTML")
+            elif media_type == "photo":
+                await bot.send_photo(chat_id=user.id, photo=file_id, caption=caption, parse_mode="HTML")
+            else:
+                await bot.send_video(chat_id=user.id, video=file_id, caption=caption, supports_streaming=True, parse_mode="HTML")
+            await group_message.reply_text("📩 Group media is restricted here — I sent it to your DM!")
+            return True
+        except Exception:
+            bot_username = getattr(bot, "username", None)
+            if bot_username:
+                token = self._store_pending_url(url)
+                kb = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📩 Get in DM", url=f"https://t.me/{bot_username}?start=dl_{token}")]]
+                )
+                await group_message.reply_text(
+                    "🔒 This group restricts bot media uploads. Tap below to get it in DM:",
+                    reply_markup=kb,
+                )
+                return True
+            return False
+
+    async def _deliver_file_via_dm_fallback(
+        self,
+        update: Update,
+        context: Optional[ContextTypes.DEFAULT_TYPE],
+        group_message,
+        url: str,
+        result,
+        caption: str,
+        status_msg,
+    ) -> bool:
+        """If a group forbids bot media, upload the downloaded file to user's DM instead."""
+        user = getattr(update, "effective_user", None)
+        bot = getattr(context, "bot", None) if context else None
+        if not bot or not user or not result.file_path:
+            return False
+        try:
+            with open(result.file_path, "rb") as media_fp:
+                if result.media_type == "audio":
+                    await bot.send_audio(chat_id=user.id, audio=media_fp, title=result.title, caption=caption, parse_mode="HTML")
+                elif result.media_type == "photo":
+                    await bot.send_photo(chat_id=user.id, photo=media_fp, caption=caption, parse_mode="HTML")
+                else:
+                    kwargs: Dict[str, object] = {
+                        "chat_id": user.id,
+                        "video": media_fp,
+                        "caption": caption,
+                        "supports_streaming": True,
+                        "parse_mode": "HTML",
+                    }
+                    if result.width:
+                        kwargs["width"] = result.width
+                    if result.height:
+                        kwargs["height"] = result.height
+                    if result.duration:
+                        kwargs["duration"] = result.duration
+                    await bot.send_video(**kwargs)
+            notice = "📩 Group media is restricted here — I sent the video to your DM!"
+            if status_msg is not None:
+                await status_msg.edit_text(notice)
+            else:
+                await group_message.reply_text(notice)
+            return True
+        except Exception:
+            bot_username = getattr(bot, "username", None)
+            if bot_username:
+                token = self._store_pending_url(url)
+                kb = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📩 Open in DM", url=f"https://t.me/{bot_username}?start=dl_{token}")]]
+                )
+                notice = "🔒 This group restricts bot media uploads. Start me in DM and tap below:"
+                if status_msg is not None:
+                    await status_msg.edit_text(notice, reply_markup=kb)
+                else:
+                    await group_message.reply_text(notice, reply_markup=kb)
+                return True
+            return False

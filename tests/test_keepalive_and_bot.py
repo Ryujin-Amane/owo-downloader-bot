@@ -185,3 +185,64 @@ async def test_group_chat_filtering(tmp_path: Path) -> None:
         SimpleNamespace(),
     )
     assert mock_downloader.download.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_group_dl_reply_and_dm_fallback(tmp_path: Path) -> None:
+    from telegram.error import TelegramError
+
+    settings = Settings(
+        bot_token="123:ABC",
+        bot_name="OWO Downloader Bot",
+        download_dir=tmp_path / "downloads",
+        cache_db_path=tmp_path / "cache.db",
+    )
+    work_dir = tmp_path / "work2"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    video_file = work_dir / "sample2.mp4"
+    video_file.write_bytes(b"SAMPLE_VIDEO_DATA_2")
+
+    mock_downloader = MagicMock()
+    mock_downloader.download = AsyncMock(
+        return_value=DownloadResult(
+            success=True,
+            file_path=video_file,
+            work_dir=work_dir,
+            media_type="video",
+            title="Replied YouTube Video",
+            engine="invidious",
+            file_size=len(b"SAMPLE_VIDEO_DATA_2"),
+            width=720,
+            height=1280,
+            duration=15,
+        )
+    )
+    bot = OwoBot(settings=settings, downloader=mock_downloader)
+
+    # /dl used as a reply to a message containing a YouTube link in a group that blocks bot media
+    replied_msg = SimpleNamespace(text="https://youtube.com/shorts/PDGw5ZdBDlk", entities=[], caption=None, caption_entities=[])
+    status_msg = MagicMock()
+    status_msg.edit_text = AsyncMock()
+    status_msg.delete = AsyncMock()
+
+    grp_cmd_msg = MagicMock()
+    grp_cmd_msg.text = "/dl"
+    grp_cmd_msg.reply_to_message = replied_msg
+    grp_cmd_msg.chat = MagicMock(type="supergroup")
+    grp_cmd_msg.chat.send_action = AsyncMock()
+    grp_cmd_msg.reply_text = AsyncMock(return_value=status_msg)
+    grp_cmd_msg.reply_video = AsyncMock(side_effect=TelegramError("Not enough rights to send videos"))
+
+    fake_tg_bot = MagicMock()
+    fake_tg_bot.username = "OwODownloaderBot"
+    fake_tg_bot.send_video = AsyncMock()
+
+    await bot.cmd_download(
+        SimpleNamespace(message=grp_cmd_msg, effective_user=SimpleNamespace(id=12345, is_bot=False)),
+        SimpleNamespace(args=[], bot=fake_tg_bot),
+    )
+
+    assert mock_downloader.download.await_count == 1
+    assert fake_tg_bot.send_video.await_count == 1
+    assert fake_tg_bot.send_video.call_args.kwargs["chat_id"] == 12345
+    assert "sent the video to your DM" in status_msg.edit_text.call_args.args[0]
